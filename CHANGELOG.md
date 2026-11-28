@@ -1,5 +1,74 @@
 # 更新日志
 
+## v2.3.0 — 2026-11-29
+
+> 这一轮的主线是「让 NSFW 这条链路的规则真的落到行为上」，外加一个把模型注意力钉住
+> 跨轮剧情的机制。括号里仍是函数名 / 配置项，可在代码中对照。
+
+### 新增
+
+- **NSFW 剧情 flag（跨轮大纲）**（`core/nsfw_plot.py`：`PlotStore` / `build_block` /
+  `generate_outline`；工具 `nsfw_plot_start` / `nsfw_plot_end`；配置 `enable_nsfw_plot` /
+  `nsfw_plot_model` / `nsfw_plot_timeout`）：角色调 `nsfw_plot_start` 时先派子代理按
+  **自身人格与世界观**写一份四段大纲（暗示 → 按捺不住 → 占有欲 → 收束），连同前提落盘到
+  `state/_nsfw_plot.json`；flag 在线期间每轮把大纲以 `extra_user_content_parts` +
+  `mark_as_temp()` 注入 —— **不落库、不进聊天记录、不被滚动窗口挤掉**，轮数逐轮递增；
+  剧情结束由角色调 `nsfw_plot_end` 放下。大纲输出必须带 `①②③④` 四段标记，拿不到就
+  当没写成（避免把"我无法创作"当大纲每轮注入）。配套技能 `data/skills/func_nsfw_plot`。
+- **发送侧剥离思考块**（`core/history_hygiene.install_send_side_strip` /
+  `blank_payload_reasoning` / `set_send_side_strip_enabled`；`main._ensure_send_side_strip`）：
+  钩子装在 `ProviderOpenAIOfficial._finally_convert_payload` 上，**只清发出去的 think 正文**，
+  `req.contexts` 与落库历史一个字节不动。装不上自动退回请求侧剥离并告警。
+- **NSFW 规范升级**（`skills/_pfm_framework/nsfw/{core_private,core_nobracket,policy_private,
+  policy_nobracket}.md`）：新增「台词里概率性漏音」「身体反应自己判」「他的动作归他（将要 ≠ 已发生）」
+  「跨轮反重复」「部位名词表」「至少两个括号块」六条硬约束，以及「默认纯爱、明确要求才跟」的底线节。
+- **非 NSFW 会话的技能清单剥离**（`core/inject.strip_nsfw_skills`）：框架的
+  `build_skills_prompt()` 不分会话，普通群聊也会带上「NSFW 场景的推进策略…」；现在
+  `eff_nsfw` 为假时把这几条整条摘掉（含规则段里拿它当示例的路径），一条不剩时整段
+  `## Skills` 一起删。
+- **管理页 `select_provider` 字段渲染成下拉**（`webadmin.build_config` 增加 `providers`、
+  `judge.list_chat_provider_ids`、`pages/admin`）：数据源只收能当子代理的 chat provider；
+  当前值不在列表里会补一个 option，拿不到列表则退回文本框。
+- **风格库**（`core/style_bank.py`：`card` / `lexicon` / `exemplars`；配置 `style_bank_enabled` /
+  `style_bank_model_keywords`；管理页「风格」页签）：把写作口径当数据喂进去——硬规则卡、替换表与禁句、
+  按场景挑 2 条样例；只在装配了露骨内容规范的会话生效，且只对指定模型注入。
+- **年龄口径守卫**（`core/age_guard.py`；配置 `age_guard_*`）：把外部 grok-shield 的活搬进插件。
+  上游 grok 系有硬年龄闸，它做两件事——用户句里有年龄线索/缺成年锚点就**改写用户句**，
+  被上游拒了就按成年口径**重问一次**（只一次、不带 tools、失败就原拒答照发）。
+- **外部扩展接口**（`core/extapi.py`）：供其它插件读会话状态 / 上交上下文行；
+  **没有注册者时零行为**，不 import 任何外部插件。
+- **记忆卫生**（`core/memory/hygiene.py`）与人格切换上下文对账（`_sync_session_persona_context`）：
+  把「拒答声明」从长期记忆与图谱里清出去；人格切换时按人格对齐会话，不再串台。
+- **迁移脚本**：`migrations/refix_degraded_memory.py`（用指定模型重固化被上游拒答而降级的记忆：
+  重写 summary/topics/key_facts/kind/importance + 重算向量 + 重建图谱条目，默认干跑、写前整库备份）、
+  `restore_reasoning_from_backup.py`（从 `data_v4.db.bak-*` 按正文对齐补回被误删的 think）、
+  `rollback_last_turns.py`（回滚最近 N 轮会话）、`show_thinking.py`（查库看落盘思考）、
+  `purge_memory_refusal.py` / `purge_reasoning_pollution.py`（清洗被拒答/思考污染的旧记忆）。
+
+### 变更
+
+- `_conf_schema.json` 新增 `enable_nsfw_plot` / `nsfw_plot_model` / `nsfw_plot_timeout`；
+  `strip_history_reasoning` 与 `prune_saved_reasoning` 的说明改为「发送时清空正文、库原样保留」。
+- `core/history_hygiene.DEFAULT_TOOL_NAMES` 收录 `nsfw_plot_start` / `nsfw_plot_end`，
+  它们的结果（含大纲全文）按既有规则在旧轮次被替换成占位符。
+- `core/inject.build_inject_text`：非 NSFW 会话只说一句「禁止色情内容」；对特权用户改为
+  「没有开启露骨内容，尺度自己把握，不必展开、不用给写法」——**动态段不再携带任何写法指引**。
+- `webadmin` 的装配预览接口改从查询串读 `nsfw`（此前只写形参，页面点"关"也不生效），
+  并在带 `umo` 时跟随该会话的实际开关。
+
+### 修复
+
+- **历史里的思考块被逐轮删光**：旧实现把 `req.contexts = strip_reasoning(req.contexts)` 放在
+  `on_llm_request`，而框架会用同一份 contexts 建 `run_context.messages`、跑完
+  `internal._save_to_history()` **全量覆盖**写回 `conversations.history` —— 每轮剥一次、库里就永久少一次
+  （实测活跃会话从 50 段掉到 1 段）。改到 provider 组完 payload 的最后一跳后，库原样保留。
+- **非 NSFW 会话的提示词污染**：技能清单里的 NSFW 条目 + 写法词不再出现在不允许的会话里。
+- **装配预览与实况不一致**：预览的 `nsfw` 开关如今真的生效。
+
+### 测试
+
+- 51 个测试模块，`python tests/run_tests.py` **987 通过 / 0 失败 / 1 跳过**（含新增
+  `test_nsfw_plot.py`、`test_nsfw_gate.py`、`test_reasoning_hygiene.py`）。
 ## v2.2.0 — 2026-11-09
 
 > 这一段的代码此前只存在于线上运行目录，本轮整理按「以运行版本为准」把它同步进仓库，

@@ -6,7 +6,7 @@
 人格状态机、长期记忆、注意力判定、主动消息、流式分段、角色名识别、印象系统，
 再加上 **按平台实例隔离的配置与记忆库**、**人格池 × 实例的授权矩阵**。
 
-> 适用 AstrBot `>= 4.27.0`，Python `3.10+`。当前版本 **v2.2.0**（见 [CHANGELOG](CHANGELOG.md)）。
+> 适用 AstrBot `>= 4.27.0`，Python `3.10+`。当前版本 **v2.3.0**（见 [CHANGELOG](CHANGELOG.md)）。
 > 许可证 MIT，署名要求见文末。
 
 ---
@@ -313,6 +313,11 @@ astrbot_plugin_chatcore_neo/
 │   ├── output.py           # 分段与标记清洗
 │   ├── assembler.py        # 提示词装配
 │   ├── inject.py           # 注入片段
+│   ├── nsfw_plot.py        # NSFW 剧情 flag（跨轮大纲注入）
+│   ├── history_hygiene.py  # 历史清洗（思考块/拒答/工具结果/发送侧剥离）
+│   ├── style_bank.py       # 风格库
+│   ├── age_guard.py        # 年龄口径守卫
+│   ├── extapi.py           # 外部上下文注入接口
 │   ├── webadmin.py         # 管理页后端（WebAPI）
 │   └── ...
 ├── pages/admin/index.html  # 管理页前端（单文件，无构建）
@@ -364,7 +369,7 @@ plugin_data/chatcore_neo/
 
 ## 测试
 
-仓库自带 43 个测试模块（覆盖人格、记忆、图谱、注意力、主动消息、流式分段、管理页、多实例、人格组等）。
+仓库自带 51 个测试模块（覆盖人格、记忆、图谱、注意力、主动消息、流式分段、管理页、多实例、人格组等）。
 
 ### 跑法
 
@@ -436,7 +441,7 @@ python tests/memory_eval.py --json    # 机器可读，用于前后 diff
 
 ## 版本与更新日志
 
-当前版本 **v2.2.0**（`metadata.yaml` 的 `version` 与 [CHANGELOG](CHANGELOG.md) 顶部条目一致）。
+当前版本 **v2.3.0**（`metadata.yaml` 的 `version` 与 [CHANGELOG](CHANGELOG.md) 顶部条目一致）。
 
 - [CHANGELOG.md](CHANGELOG.md) — 逐版本的新增 / 变更 / 修复
 - 兼容性：`astrbot_version >= 4.27.0`；支持 `aiocqhttp`、`telegram`、`discord`、`webchat`
