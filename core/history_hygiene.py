@@ -34,7 +34,10 @@ from typing import Any, Iterable
 #     旧的那份是过期快照，留着只会占上下文、还可能误导。
 DEFAULT_TOOL_NAMES = ("world_read", "world_search", "world_list",
                       "persona_list", "persona_switch",
-                      "memory_search", "memory_note")
+                      "memory_search", "memory_note",
+                      # 剧情 flag 的两个工具：结果里带着大纲全文，留着只会
+                      # 每轮重复占上下文（大纲本来就由 temp 分块注入）。
+                      "nsfw_plot_start", "nsfw_plot_end")
 
 PLACEHOLDER = "[此前读取的规则/设定全文已剥离，以当前注入的内容为准]"
 
@@ -264,7 +267,7 @@ def stripped_report(contexts: list, *,
              if name in names]
     total_bytes = 0
     stripped = 0
-    ids = {cid for _i, cid, _n in calls}
+    ids = {cid for _i, _cid, _n in calls}
     for ctx in contexts:
         if isinstance(ctx, dict) and ctx.get("role") == "tool" \
                 and str(ctx.get("tool_call_id")) in ids:
@@ -276,3 +279,357 @@ def stripped_report(contexts: list, *,
                 stripped += 1
     return {"tool_results": len(ids), "bytes": total_bytes,
             "already_stripped": stripped}
+
+
+# ---------------------------------------------------------------- 思考块
+#
+# 为什么必须剥（2026-11-20，grok-4.7 实测）
+# ------------------------------------------
+# 框架把模型的思考**落库**成 assistant 消息里的分块
+#     {"role": "assistant",
+#      "content": [{"type": "think", "think": "……"}, {"type": "text", "text": "……"}]}
+# （`tool_loop_agent_runner._complete_with_assistant_response()` 追加
+#  `ThinkPart` → `internal._save_to_history()` 落盘），发请求前
+# `openai_source._finally_convert_payload()` 又把所有 `type=="think"` 分块
+# 合并成 `message["reasoning_content"]` **回传上游**。
+#
+# 于是模型每一轮都读到自己上一轮的思考。对 NSFW / 破甲场景这是致命的：
+# 它上一轮想了"这段是未成年向、必须拒"，下一轮就把这句当成既定事实继续拒，
+# 而且越拒越硬（实测连续 5 轮自我加固，system prompt 里的授权被自己的历史
+# 吃掉）。思考内容对**用户**不可见，对**模型**却是最高权重的自述 ——
+# 剥掉它在语义上是零损失（当轮思考仍在当轮生效，只是不再回灌下一轮）。
+REASONING_PART_TYPES = frozenset({"think", "thinking", "reasoning"})
+REASONING_MESSAGE_KEYS = ("reasoning_content", "reasoning", "reasoning_signature")
+
+
+def _part_type(part: Any) -> str:
+    if isinstance(part, dict):
+        return str(part.get("type") or "").lower()
+    return ""
+
+
+def _reasoning_chars(part: Any) -> int:
+    if isinstance(part, dict):
+        for key in ("think", "thinking", "reasoning", "text"):
+            val = part.get(key)
+            if isinstance(val, str):
+                return len(val)
+    return 0
+
+
+def _is_signed(part: Any) -> bool:
+    """思考块是否带"加密签名"（Gemini 的 thought_signature / Anthropic 的 signature）。
+
+    这两家的签名**有协议意义**：带 `tool_calls` 的 assistant 消息如果丢了签名块，
+    上游会直接 400（Gemini 的 function call thought_signature、
+    Anthropic 的 extended thinking + tool use）。所以这类块不能无脑剥。
+    """
+    if not isinstance(part, dict):
+        return False
+    val = part.get("encrypted")
+    return isinstance(val, str) and bool(val.strip())
+
+
+def strip_reasoning(contexts: list, *,
+                    part_types: Iterable[str] = REASONING_PART_TYPES,
+                    keys: Iterable[str] = REASONING_MESSAGE_KEYS,
+                    drop_empty: bool = True,
+                    keep_signed_tool_thinking: bool = True) -> tuple[list, int]:
+    """把历史里的思考块剥掉，返回 (新 contexts, 剥掉的字符数)。
+
+    * assistant 消息 content 里的 `{"type": "think"}` 分块整块删除；
+    * 消息上的 `reasoning_content` / `reasoning` / `reasoning_signature`
+      字段整键删除（少数 provider 直接以字段形式回灌）；
+    * 剥完变空的消息：带 `tool_calls` 的保留（配对不能断），
+      content 置 None；不带的直接丢掉（`drop_empty=True`），
+      免得给上游发一条"既没正文也没工具调用"的坏 assistant 消息。
+
+    **例外**：`keep_signed_tool_thinking=True` 时，带 `encrypted` 签名、且所在
+    消息有 `tool_calls` 的思考块保留 —— Gemini / Anthropic 的工具调用连续性
+    依赖这些签名，剥了会让上游 400。它们本来就是"签名 + 空 think"的壳，
+    不承载可读的安全审查文本，留着不制造污染。
+
+    幂等：没有思考块时原样返回、字符数为 0。**不修改入参**。
+    """
+    if not contexts:
+        return contexts, 0
+    types = {str(t).lower() for t in part_types}
+    key_set = {str(k) for k in keys}
+    removed = 0
+    out: list = []
+    for ctx in contexts:
+        if not isinstance(ctx, dict):
+            out.append(ctx)
+            continue
+        msg = dict(ctx)
+        # ① 字段形式
+        for key in list(msg.keys()):
+            if key in key_set:
+                val = msg.pop(key)
+                # `reasoning_signature` 是加密签名，不是文本，不计入省的字符数
+                if isinstance(val, str) and key != "reasoning_signature":
+                    removed += len(val)
+        # ② 分块形式
+        content = msg.get("content")
+        if isinstance(content, list):
+            has_tools = bool(msg.get("tool_calls"))
+            kept = []
+            for part in content:
+                if _part_type(part) in types:
+                    if keep_signed_tool_thinking and has_tools \
+                            and _is_signed(part):
+                        kept.append(part)      # 签名块：留着，否则上游 400
+                        continue
+                    removed += _reasoning_chars(part)
+                    continue
+                kept.append(part)
+            if len(kept) == len(content):
+                out.append(msg)
+                continue
+            if kept:
+                msg["content"] = kept
+                out.append(msg)
+                continue
+            # 一块不剩
+            if has_tools:
+                msg["content"] = None
+                out.append(msg)
+            elif not drop_empty:
+                msg["content"] = None
+                out.append(msg)
+            # drop_empty 且无 tool_calls → 整条丢弃
+            continue
+        out.append(msg)
+    return out, removed
+
+
+def reasoning_report(contexts: list) -> dict:
+    """统计历史里还有多少思考块（doctor / 调试用）。"""
+    types = {str(t).lower() for t in REASONING_PART_TYPES}
+    msgs = 0
+    chars = 0
+    for ctx in contexts or []:
+        if not isinstance(ctx, dict):
+            continue
+        hit = any(k in ctx for k in REASONING_MESSAGE_KEYS)
+        content = ctx.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if _part_type(part) in types:
+                    hit = True
+                    chars += _reasoning_chars(part)
+        if hit:
+            msgs += 1
+    return {"messages": msgs, "chars": chars}
+
+
+# ---------------------------------------------------------------- 拒答隔离
+#
+# 第二类污染：模型自己的**安全拒答**（"这是违法的，不画"/"作为 AI 不能"）。
+# 它由 `output.is_refusal` 覆盖不到（那是上游过滤夹带的英文软拒绝），
+# 于是拒答原文连同它的思考一起进历史，成为下一轮最强的前例。
+#
+# 处理方式：**改写而非删除**。删掉 assistant 消息会留下两条连续 user
+# 消息（多数 OpenAI 兼容 API 容忍，但 Gemini 系与部分网关会 400），
+# 改写正文成一句中性过场则结构完全不变、且抹掉了"拒答"这个前例本身。
+DEFAULT_REFUSAL_PLACEHOLDER = "（这话头岔开了）"
+
+
+def _plain_text(content) -> str:
+    """从 content（str 或分块 list）里取纯文本，忽略思考/图片分块。"""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        buf = []
+        for part in content:
+            if isinstance(part, dict) and str(part.get("type")) == "text":
+                val = part.get("text")
+                if isinstance(val, str):
+                    buf.append(val)
+            elif isinstance(part, str):
+                buf.append(part)
+        return "\n".join(buf)
+    return ""
+
+
+def _rewrite_text_parts(content, text: str):
+    """把 content 里的 text 分块合并成一段 `text`，其余分块原样保留。"""
+    if isinstance(content, str):
+        return text
+    if not isinstance(content, list):
+        return content
+    out: list = []
+    placed = False
+    for part in content:
+        if isinstance(part, dict) and str(part.get("type")) == "text":
+            if not placed:
+                new_part = dict(part)
+                new_part["text"] = text
+                out.append(new_part)
+                placed = True
+            continue
+        out.append(part)
+    if not placed:
+        out.append({"type": "text", "text": text})
+    return out
+
+
+def quarantine_refusals(contexts: list, *,
+                        placeholder: str = DEFAULT_REFUSAL_PLACEHOLDER,
+                        roles: Iterable[str] = ("assistant",)) -> tuple[list, int]:
+    """把历史里"模型自己的安全拒答"改写成中性过场，返回 (新 contexts, 改写条数)。
+
+    只动 `roles` 里列出的角色（默认只有 assistant），不动 user 原文。
+    `is_safety_refusal()` 的判定很窄（见 output.py），不会误伤正常台词。
+    """
+    from .output import is_safety_refusal
+    if not contexts:
+        return contexts, 0
+    roles_set = {str(r) for r in roles}
+    hit = 0
+    out: list = []
+    for ctx in contexts:
+        if not isinstance(ctx, dict) or ctx.get("role") not in roles_set:
+            out.append(ctx)
+            continue
+        msg = dict(ctx)
+        text = _plain_text(msg.get("content"))
+        if not is_safety_refusal(text):
+            out.append(msg)
+            continue
+        msg["content"] = _rewrite_text_parts(msg.get("content"), placeholder)
+        out.append(msg)
+        hit += 1
+    return out, hit
+
+
+# ---------------------------------------------------------------- 发送侧剥离
+#
+# 为什么"请求前改 req.contexts"是错的（2026-11-25 回归复盘）
+# ----------------------------------------------------------
+# `on_llm_request` 里 `req.contexts = strip_reasoning(req.contexts)` 看起来
+# 只管这一轮请求，其实不是：
+#
+#   `ToolLoopAgentRunner.__init__` 把 `request.contexts` 灌进
+#   `run_context.messages`（tool_loop_agent_runner.py:315），跑完
+#   `internal._save_to_history()` 又拿这份 messages **全量覆盖**写回
+#   conversations.history（internal.py:460 → 586）。
+#
+# 于是每轮都把库里的 think 永久删掉，只剩本轮新生成的那一条。实测：
+# 11-22 之后还活跃的会话从 50 段掉到 1 段，而 11-20 之前就不活跃的会话
+# 仍是 48/49/50 段（没再落库，所以没被覆盖）。
+#
+# 正确位置是 provider 组完 payload 的最后一跳：
+# `ProviderOpenAIOfficial._finally_convert_payload()` 会把 content 里的
+# think 分块拼成 `reasoning_content` 回传上游。在那里把 think 正文清空
+# （`type` 与 `encrypted` 签名都保留），上游收到的 reasoning 就是空串，
+# 而 `req.contexts` 与落库历史一个字节都不动 —— 这才是"发的时候剥、
+# 本地照留"。
+#
+# 为什么在 provider 层是安全的：`_prepare_chat_payload()` 里
+# `context_query = copy.deepcopy(self._ensure_message_to_dicts(contexts))`，
+# 动的是深拷贝副本，回不到 `run_context.messages`。
+SEND_SIDE_STRIP_ENABLED = True
+_SEND_SIDE_STRIP_INSTALLED = False
+
+
+def set_send_side_strip_enabled(flag: bool) -> None:
+    """开关发送侧剥离（由 `strip_history_reasoning` 每轮同步）。
+
+    除了模块全局，还会同步到**已装钩子的函数属性**上：插件既可能被当成
+    `core.history_hygiene`、也可能被当成 `astrbot_plugin_chatcore_neo.core.
+    history_hygiene` 加载，两份模块的全局互不相通，只有挂在类方法上的属性
+    是唯一真相。
+    """
+    global SEND_SIDE_STRIP_ENABLED
+    SEND_SIDE_STRIP_ENABLED = bool(flag)
+    try:
+        from astrbot.core.provider.sources.openai_source import (
+            ProviderOpenAIOfficial as _Provider,
+        )
+        fn = getattr(_Provider, "_finally_convert_payload", None)
+        if fn is not None and getattr(fn, "_ccn_send_side_strip", False):
+            fn._ccn_enabled = bool(flag)      # type: ignore[attr-defined]
+    except Exception:
+        pass
+
+
+def blank_payload_reasoning(payloads: dict) -> int:
+    """清空 payload 里历史 think 分块的正文，返回清掉的字符数。
+
+    只动 `type` 命中 `REASONING_PART_TYPES` 的分块；`encrypted`
+    （Gemini 的 thought_signature / Anthropic 的 signature）原样保留 ——
+    那是协议字段，不是可读文本。
+
+    幂等：已经空了的正文不计入返回的字符数，也不会报错。
+    """
+    if not isinstance(payloads, dict):
+        return 0
+    types = {str(t).lower() for t in REASONING_PART_TYPES}
+    removed = 0
+    for message in payloads.get("messages") or []:
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if _part_type(part) not in types:
+                continue
+            body = part.get("think")
+            if isinstance(body, str) and body:
+                removed += len(body)
+                part["think"] = ""
+    return removed
+
+
+def install_send_side_strip() -> bool:
+    """给 openai 兼容 provider 的 payload 收尾装一层「只发签名、不发正文」。
+
+    钩子装在 `ProviderOpenAIOfficial._finally_convert_payload` 上，先清空
+    think 正文、再走框架原逻辑，所以下游看到的 `reasoning_content` 是空串。
+    `ProviderXAI` / `ProviderGroq` 等子类只做 `super()` 调用，同样会被覆盖。
+
+    Returns:
+        bool: 是否已装好。装不上（框架改了方法名或类不在）时返回 False，
+        调用方自行决定是否退回请求侧剥离。
+
+    Note:
+        幂等：重复调用只会命中外层缓存，不会套第二层。
+    """
+    global _SEND_SIDE_STRIP_INSTALLED
+    if _SEND_SIDE_STRIP_INSTALLED:
+        return True
+    try:
+        from astrbot.core.provider.sources.openai_source import (
+            ProviderOpenAIOfficial,
+        )
+    except Exception:
+        return False
+    orig = getattr(ProviderOpenAIOfficial, "_finally_convert_payload", None)
+    if orig is None:
+        return False
+    if getattr(orig, "_ccn_send_side_strip", False):
+        _SEND_SIDE_STRIP_INSTALLED = True
+        return True
+
+    def _finally_convert_payload(self, payloads: dict) -> None:
+        try:
+            if getattr(_finally_convert_payload, "_ccn_enabled",
+                       SEND_SIDE_STRIP_ENABLED):
+                blank_payload_reasoning(payloads)
+        except Exception:      # 剥离失败绝不能让整轮请求挂掉
+            pass
+        return orig(self, payloads)
+
+    _finally_convert_payload._ccn_send_side_strip = True  # type: ignore[attr-defined]
+    _finally_convert_payload._ccn_enabled = bool(SEND_SIDE_STRIP_ENABLED)  # type: ignore[attr-defined]
+    # 记下最底层的原函数：排障 / 测试要能把类属性还原回去
+    _finally_convert_payload._ccn_orig = getattr(  # type: ignore[attr-defined]
+        orig, "_ccn_orig", orig)
+    _finally_convert_payload.__name__ = getattr(
+        orig, "__name__", "_finally_convert_payload")
+    _finally_convert_payload.__doc__ = getattr(orig, "__doc__", None)
+    ProviderOpenAIOfficial._finally_convert_payload = _finally_convert_payload
+    _SEND_SIDE_STRIP_INSTALLED = True
+    return True

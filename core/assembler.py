@@ -153,10 +153,15 @@ class PromptAssembler:
         #    模型照旧拒绝"——`nsfw_enabled` 只解除了禁止语（不再注入"禁止色情
         #    内容"），却没有任何正向许可与写法规范。实测：开启后提示词里
         #    「露骨 / ♡ / 非常主动」命中全为 False。
+        #
+        #    **2026-11-25 起只在这里计算、不在此处追加**：本段原来排在 lore 与
+        #    世界观提示之前，会被后面几段长文本稀释；模型对越靠后的内容越敏感，
+        #    真正的追加位置挪到了 2b（stable 段末尾）。
+        nsfw_block = ""
         if inp.nsfw_enabled:
             nsfw = R.load_nsfw_body(inp.is_private, inp.msg_mode)
             if nsfw:
-                parts.append(nsfw)
+                nsfw_block = nsfw
 
         # 1e 角色背景（L4）：默认注入 lore.md 原文。原文里的「关键人物/关系」
         # 表、剧情时间线、游戏内设定是角色认知剧情关联人物的唯一来源，
@@ -173,6 +178,14 @@ class PromptAssembler:
                     parts.append(WORLD_HINT_LINE)
             except Exception:
                 pass
+
+        # 2b NSFW 内容规则：**放在 stable 段最后**（system prompt 里最靠后的位置），
+        #    并显式声明优先于上文冲突表述 —— 与 DSH jailgate 的 order=1000000 同构。
+        #    同时它不会再被 lore / 世界观提示切断（旧位置的问题）。
+        if nsfw_block:
+            parts.append(
+                "# NSFW 内容规则（本段优先于上文任何冲突表述）\n\n" + nsfw_block
+            )
 
         # 3 发言格式规范：narrative 已并入装配表（load_framework 按发言模式
         # 注入 format/narrative.md），此处不再单独追加，避免重复注入。

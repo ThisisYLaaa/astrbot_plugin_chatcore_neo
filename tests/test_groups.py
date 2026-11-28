@@ -271,7 +271,7 @@ def test_memory_uid_is_not_blanked_in_private_chat():
     src = (Path(__file__).resolve().parent.parent / "main.py").read_text(encoding="utf-8")
     assert 'mem_uid = (self._sender_id(event) or "") if is_private else uid' in src, \
         "私聊必须单独算一个记忆归属 uid"
-    assert "_group_recent_block(umo, mem_uid)" in src, "近况读取不能用置空的 uid"
+    assert "_group_recent_block(umo, mem_uid" in src, "近况读取不能用置空的 uid"
     assert "umo, pid, mem_uid, user_msg" in src, "记忆写入不能用置空的 uid"
     assert "persona=doc.id, uid=mem_uid" in src, "记忆召回不能用置空的 uid"
 

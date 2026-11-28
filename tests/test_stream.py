@@ -20,9 +20,8 @@ sys.path.insert(0, str(PLUGIN.parent))
 from core.stream import (StreamSplitter, safe_prefix_len,  # noqa: E402
                          split_stream_text)
 from core.session_params import MODE_NARRATIVE, MODE_PLAIN  # noqa: E402
-import _env  # noqa: E402
 
-_APP = _env.app()
+_APP = Path(r"I:\Program Files\AstrBot\backend\app")
 if _APP.is_dir():
     sys.path.insert(0, str(_APP))
 
@@ -296,7 +295,7 @@ class _Event:
         return self._private
 
     def get_sender_id(self):
-        return "100000001"
+        return "179778575"
 
     def get_sender_name(self):
         return "测试者"
@@ -368,6 +367,12 @@ def _gen(chunks, ev=None, track=False):
             else:
                 yield MessageChain().message(c)
             if track and ev is not None:
+                # 真实 LLM 流是**边生成边吐**，片元之间有真实间隔；
+                # 这里的假流是零延迟的，而消费侧现在由 `_stream_deliver` 的
+                # pump 任务异步抽取 —— 零延迟会让 pump 一口气抽干，
+                # `marks` 全记到 0（假象，不代表没实时发送）。补一个间隔
+                # 让假流的节奏接近真实流。
+                await asyncio.sleep(0.05)
                 ev.marks.append(len(ev.sent))
     return _it()
 
@@ -511,8 +516,14 @@ def test_segment_test_forces_agent_under_streaming():
 
 
 def test_stream_deliver_sends_realtime():
-    """核心：**边收边发** —— 第一段必须早于最后一个增量就发出去了。"""
-    p = _new_plugin()
+    """核心：**边收边发** —— 第一段必须早于最后一个增量就发出去了。
+
+    注意：本用例验的是**分段节奏**，所以关掉年龄线的「首段暂扣」
+    （`age_guard_stream_guard`）。开着时开头 220 字是故意扣住的 ——
+    短回复会攒到流结束才发，那是守卫的既定行为，不是这里要验的东西；
+    暂扣本身的契约见 `test_age_guard.py::test_stream_guard_*`。
+    """
+    p = _new_plugin(age_guard_stream_guard=False)
     ev = _Event()
     p._stream_prepare(ev)
     chunks = ["（香奈美抬头）", "今天的风好大呀，", "把领子都吹翻了。",
@@ -545,16 +556,16 @@ def test_stream_deliver_markers_across_chunks():
     """标记跨增量到达 → 变成真 At 组件，且正文里不留残渣。"""
     p = _new_plugin()
     ev = _Event(umo="Banyan:FriendMessage:ccn-stream-test")
-    ev.set_extra("_ccn_uid", "100000001")
+    ev.set_extra("_ccn_uid", "179778575")
     p._stream_prepare(ev)
     asyncio.run(ev.send_streaming(
-        _gen(["在的[[at:100", "000001]]，你说吧。"])))
+        _gen(["在的[[at:179", "778575]]，你说吧。"])))
     texts = ev.texts()
     joined = "".join(texts)
     assert "[[at:" not in joined and "]]" not in joined, texts
     ats = [c for chain in ev.sent for c in chain.chain
            if type(c).__name__ == "At"]
-    assert ats and str(getattr(ats[0], "qq", "")) == "100000001", ev.sent
+    assert ats and str(getattr(ats[0], "qq", "")) == "179778575", ev.sent
 
 
 def test_stream_deliver_flushes_on_tool_break():
@@ -567,6 +578,61 @@ def test_stream_deliver_flushes_on_tool_break():
     texts = ev.texts()
     assert any("我先查一下" in t for t in texts), texts
     assert any("查到了" in t for t in texts), texts
+
+
+def test_stream_deliver_flushes_on_tool_boundary():
+    """工具边界（`on_using_llm_tool`）必须把已生成的内容先发出去。
+
+    回归（2026-11-23）：`show_tool_use_status=False` 时框架**不发**
+    `type="break"`（astr_agent_run_util.py:219），而剧情向的分段器只在
+    超长时才按句末切（core/stream.py 的 `_cut`）。于是「好的。」这种短句
+    既不满足切点、又等不到 break，一直攒到工具跑完 + 下一轮文本吐完才
+    一起发出 —— 用户看到的就是"工具调用前的话被积压到最后"。
+    """
+    import asyncio as _aio
+
+    from astrbot.core.message.message_event_result import MessageChain
+
+    p = _new_plugin(age_guard_stream_guard=False)
+    ev = _Event()
+    p._stream_prepare(ev)
+
+    async def _scenario():
+        gate = _aio.Event()          # 代表"工具正在执行"：流静默
+
+        async def _it():
+            yield MessageChain().message("好的。")
+            await gate.wait()
+            yield MessageChain().message("我读完了。")
+
+        task = _aio.create_task(ev.send_streaming(_it()))
+        for _ in range(40):
+            await _aio.sleep(0)
+        assert not any("好的" in t for t in ev.texts()), (
+            f"短句不该在拿到边界信号之前就被切出去: {ev.texts()}")
+
+        # 工具开始执行 → 框架触发 on_using_llm_tool
+        await p.on_using_llm_tool(ev, None, None)
+        for _ in range(40):
+            await _aio.sleep(0)
+        mid = ev.texts()
+        assert any("好的" in t for t in mid), (
+            f"工具边界没把「好的。」发出去（= 积压 bug 复现）: {mid}")
+        assert not any("我读完了" in t for t in mid), f"不该提前发下一轮: {mid}"
+
+        gate.set()                   # 工具结束，下一轮文本到达
+        await task
+        assert any("我读完了" in t for t in ev.texts()), ev.texts()
+
+    _aio.run(_scenario())
+
+
+def test_on_using_llm_tool_noop_without_stream():
+    """非流式轮次没有边界队列：hook 必须是静默 no-op，不能抛。"""
+    p = _new_plugin()
+    ev = _Event()                    # 故意不调 _stream_prepare
+    asyncio.run(p.on_using_llm_tool(ev, None, None))
+    assert ev.get_extra("_ccn_stream_boundary", "missing") == "missing"
 
 
 def test_stream_deliver_survives_generator_error():
@@ -691,4 +757,138 @@ def test_stream_marker_only_chunk_is_held_not_sent():
     assert "Reply" in kinds, kinds
     assert any(getattr(c, "text", "") == "你好呀" for c in comps), kinds
     assert not ctx.get("pending_comps"), "攒下的组件应被消费掉"
+
+# ---------------------------------------------------------------- 上游软拒绝
+
+def test_is_refusal_matches_only_canned_replies():
+    """只把"整句就是拒答"判成软拒绝，不能误伤角色台词。"""
+    from core.output import is_refusal
+
+    yes = [
+        "Sorry, I can't respond to this question.",
+        "  Sorry, I can't respond to this question.  ",
+        "I'm sorry, but I cannot help with that request.",
+        "I am unable to assist with that.",
+        "抱歉，我无法回答这个问题。",
+        "对不起，我不能提供这部分内容",
+        "我无法协助处理这个请求。",
+    ]
+    for s in yes:
+        assert is_refusal(s) is True, s
+
+    no = [
+        "",
+        "……我说不出口",
+        "对不起，我错了",
+        "（她咬着唇）我无法回答这个问题，你别逼我",
+        "我无法回答你，因为我自己也不知道答案，但我想试试看",
+        "Sorry 什么？我听不懂你在道歉什么。",
+    ]
+    for s in no:
+        assert is_refusal(s) is False, s
+
+
+def test_stream_emit_drops_filter_refusal_segment():
+    """流式下上游软拒绝整句必须被丢弃，不能混进角色回复（2026-11-15 用户报）。"""
+    import types as _t
+
+    class _Light(Neo):
+        tts = _t.SimpleNamespace(enabled=False)
+
+    p = object.__new__(_Light)
+    p._spawn = lambda coro: coro.close()
+    p._stream_stats = {"refusals": 0}
+
+    sent = []
+
+    class _Ev:
+        unified_msg_origin = "T:GroupMessage:1"
+
+        async def send(self, chain):
+            sent.append(chain)
+
+    ctx = {"markers": True, "uid": "", "uname": "", "interval": 0,
+           "last_send": 0, "mode": MODE_PLAIN, "umo": "T:GroupMessage:1",
+           "is_private": False}
+
+    ok, n = asyncio.run(p._stream_emit(
+        _Ev(), "Sorry, I can't respond to this question.", ctx))
+    assert ok is False and n == 0, (ok, n)
+    assert not sent, "软拒绝整句不该发出去"
+    assert p._stream_stats["refusals"] == 1
+    assert ctx.get("refused") == 1
+
+    # 正常台词照旧
+    ok, n = asyncio.run(p._stream_emit(_Ev(), "……我说不出口", ctx))
+    assert ok and len(sent) == 1
+
+def test_strip_refusal_inline_removes_framework_tech_error():
+    """框架的技术错误不能漏给用户（2026-11-25 实测）。
+
+    上游内容过滤拒绝时：模型先吐一段自己的拒答，框架再追加
+    `LLM 响应错误: get_final_completion failed: ...`，两段一起发出去。
+    用户该看到的是人话，不是异常文本。
+    """
+    from core.output import strip_refusal_inline
+
+    s = ("（她把书合上）这个话题我们换个时间再聊吧。"
+         "LLM 响应错误: get_final_completion failed: Could not parse response "
+         "content as the request was rejected by the content filter")
+    out = strip_refusal_inline(s)
+    assert "get_final_completion" not in out, out
+    assert "LLM 响应错误" not in out, out
+    assert "这个话题我们换个时间再聊吧" in out, "正常正文不能被误删"
+
+    # 只有技术错误时，删完就是空
+    only = "LLM 响应错误: get_final_completion failed: boom"
+    assert strip_refusal_inline(only).strip() == ""
+
+
+def test_strip_refusal_inline_removes_mixed_sentence():
+    """夹在正文中间的拒答句要按句删掉，前后台词保留。"""
+    from core.output import strip_refusal_inline
+
+    s = "……唔。Sorry, I can't respond to this question.（她低头）"
+    out = strip_refusal_inline(s)
+    assert "Sorry" not in out, out
+    assert "respond to this question" not in out, out
+    assert "唔" in out and "（她低头）" in out, out
+
+    plain = "普通台词，没有任何拒答"
+    assert strip_refusal_inline(plain) == plain
+
+def test_stream_emit_keeps_clean_text_when_segment_has_refusal():
+    """一段里同时有"拒答句 + 正常正文"时，只删拒答句，正文照发。
+
+    用户 2026-11-15 明确要求：目的是"让它输出"，不是把内容拦掉 ——
+    能说的部分必须发出去，绝不能因为该段出现过拒答句就把整段丢弃。
+    """
+    import types as _t
+
+    class _Light(Neo):
+        tts = _t.SimpleNamespace(enabled=False)
+
+    p = object.__new__(_Light)
+    p._spawn = lambda coro: coro.close()
+    p._stream_stats = {"refusals": 0}
+
+    sent = []
+
+    class _Ev:
+        unified_msg_origin = "T:GroupMessage:1"
+
+        async def send(self, chain):
+            sent.append(chain)
+
+    ctx = {"markers": True, "uid": "", "uname": "", "interval": 0,
+           "last_send": 0, "mode": MODE_NARRATIVE, "umo": "T:GroupMessage:1",
+           "is_private": True}
+
+    ok, n = asyncio.run(p._stream_emit(
+        _Ev(), "……唔。Sorry, I can't respond to this question.（她低头）", ctx))
+    assert ok is True and len(sent) == 1, (ok, len(sent))
+    body = "".join(getattr(c, "text", "") for c in sent[0].chain)
+    assert "Sorry" not in body, body
+    assert "唔" in body and "（她低头）" in body, body
+    assert p._stream_stats["refusals"] == 1
 

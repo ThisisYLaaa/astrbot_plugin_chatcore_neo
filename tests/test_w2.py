@@ -111,12 +111,12 @@ def test_privilege_tier():
     「全局名单 `Privilege(qids)` + 分会话前缀覆盖 `per_session=`」改成
     「**每个实例有且只有一名**特权用户」，签名变成
     `Privilege(uid_of=callable)` / `Privilege(uid="...")`。
-    旧写法 `Privilege(["100000001"])` 不但参数被忽略（列表不可调用 →
+    旧写法 `Privilege(["179778575"])` 不但参数被忽略（列表不可调用 →
     落成"没有特权用户"），而且**不报错**，属于最坏的一种静默失效，
     所以这里改成显式 `uid=`。
     """
-    pv = Privilege(uid="100000001")
-    assert pv.tier("100000001") == "intimate"
+    pv = Privilege(uid="179778575")
+    assert pv.tier("179778575") == "intimate"
     assert pv.tier("123") == "friend"
     assert pv.tier("") == "friend"
     assert Privilege.is_private_umo("Banyan:FriendMessage:1")
@@ -142,7 +142,7 @@ def test_privilege_isolated_per_instance():
     assert pv.uid_for("Sui:FriendMessage:1") == "1705744120"
     assert pv.tier("1705744120", scope="Sui:GroupMessage:2") == "intimate"
     assert pv.tier("1705744120", scope="Sui:FriendMessage:1") == "intimate"
-    assert pv.tier("100000001", scope="Sui:FriendMessage:1") == "friend"
+    assert pv.tier("179778575", scope="Sui:FriendMessage:1") == "friend"
     # 跨实例隔离：Banyan 的特权用户在 Sui 里只是普通用户
     assert pv.tier("999", scope="Banyan:FriendMessage:9") == "intimate"
     assert pv.tier("1705744120", scope="Banyan:FriendMessage:9") == "friend"
@@ -376,10 +376,10 @@ def test_assembler_stable_is_timestamp_free():
 
 # ---------------------------------------------------------------- 历史 reminder
 
-_R = ("<system_reminder>User ID: 100000001, Nickname: 希希你的芙\n"
+_R = ("<system_reminder>User ID: 179778575, Nickname: 希希你的芙\n"
       "Group name: Adofaity丨冰与火之屋\n"
       "Current datetime: 2026-10-01 13:19 (CST), Weekday: Thursday</system_reminder>")
-_TAG = "（说话人：希希你的芙，uid 100000001）"
+_TAG = "（说话人：希希你的芙，uid 179778575）"
 _CTX = ("<system_reminder>You are in a group chat. Belows are group chat context "
         "after your last reply:\n--- BEGIN CONTEXT---\n[松子/23:10:05]: [Image]\n"
         "--- END CONTEXT ---\n</system_reminder>")
@@ -494,7 +494,7 @@ def test_reminders_private_mode_keeps_time_drops_identity():
     assert parts[0]["text"] == "这是啥底模"
     assert parts[-1]["text"] == "[2026-10-01 周四 13:19]"
     assert "说话人" not in parts[-1]["text"]
-    assert "100000001" not in parts[-1]["text"]
+    assert "179778575" not in parts[-1]["text"]
 
 
 def test_reminders_private_mode_str_content():
@@ -509,7 +509,7 @@ def test_reminders_private_mode_str_content():
 
 def test_reminders_private_mode_no_datetime_drops_block():
     """私聊模式：没有 datetime 的 reminder 块整块删除（没东西可留）。"""
-    bare = ("<system_reminder>User ID: 100000001, Nickname: 希希你的芙"
+    bare = ("<system_reminder>User ID: 179778575, Nickname: 希希你的芙"
             "</system_reminder>")
     ctx = [{"role": "user", "content": [
         {"type": "text", "text": "嘿"},

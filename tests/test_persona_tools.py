@@ -24,8 +24,7 @@ import importlib  # noqa: E402
 PLUGIN = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PLUGIN))
 sys.path.insert(0, str(PLUGIN.parent))
-import _env  # noqa: E402
-_APP = _env.app()
+_APP = Path(r"I:\Program Files\AstrBot\backend\app")
 if _APP.is_dir():
     sys.path.insert(0, str(_APP))
 plugin_main = importlib.import_module(f"{PLUGIN.name}.main")
@@ -38,7 +37,7 @@ Neo = plugin_main.ChatCoreNeoPlugin
 class _Ev:
     """最小事件桩：够两个工具用。"""
 
-    def __init__(self, umo, uid="100000001", name="翼龙", private=False):
+    def __init__(self, umo, uid="179778575", name="翼龙", private=False):
         self.umo = umo
         self.uid = uid
         self.name = name
@@ -58,14 +57,43 @@ class _Ev:
         return self.name
 
     def get_group_id(self):
-        return "200000001"
+        return "132292540"
 
     def get_self_id(self):
-        return "300000005"
+        return "3473628708"
 
     @property
     def message_str(self):
         return ""
+
+
+class _CmdEv(_Ev):
+    """带 plain_result 的事件桩（`/persona` 命令是 async generator，要用它）。"""
+
+    def __init__(self, umo, msg, **kw):
+        super().__init__(umo, **kw)
+        self._msg = msg
+        self.results = []
+        self._extra = {}
+
+    @property
+    def message_str(self):
+        return self._msg
+
+    def plain_result(self, text):
+        self.results.append(text)
+        return text
+
+    def set_extra(self, key, value):
+        self._extra[key] = value
+
+    def get_extra(self, key, default=None):
+        return self._extra.get(key, default)
+
+
+async def _drain(agen):
+    """把 async generator 收成 list。"""
+    return [r async for r in agen]
 
 
 def _tool_plugin():
@@ -74,6 +102,9 @@ def _tool_plugin():
     for name in ("_persona_for", "_not_found", "_apply_persona_switch",
                  "_maybe_set_group_card", "_poke_sender",
                  "_reenter_after_persona_switch",
+                 "_conv_mgr", "_conv_lock", "_switch_context_mode",
+                 "_conv_exists", "_sync_session_persona_context_bg",
+                 "_sync_session_persona_context",
                  # 2026-10-28 人格池加了实例授权（instances/<id>/personas.json
                  # 的 grants）之后，persona_switch_tool 在真正切换前会多过一道
                  # `self._persona_ok()` / `self._persona_denied()`。两者都是真实
@@ -109,7 +140,7 @@ def _bind_start(p, umo):
 
 def test_persona_list_returns_all_with_desc():
     p = _tool_plugin()
-    ev = _Ev("Banyan:GroupMessage:200000001")
+    ev = _Ev("Banyan:GroupMessage:132292540")
     out = json.loads(_run(p.persona_list_tool(ev)))
     assert out["success"] is True
     assert out["count"] == len(p.personas.all()) > 0
@@ -120,7 +151,7 @@ def test_persona_list_returns_all_with_desc():
 
 def test_persona_list_reports_current_and_filters():
     p = _tool_plugin()
-    umo = "Banyan:GroupMessage:200000001"
+    umo = "Banyan:GroupMessage:132292540"
     ev = _Ev(umo)
     first = _bind_start(p, umo)
     out = json.loads(_run(p.persona_list_tool(ev)))
@@ -134,7 +165,7 @@ def test_persona_list_reports_current_and_filters():
 
 def test_persona_switch_denies_non_privileged():
     p = _tool_plugin()
-    umo = "Banyan:GroupMessage:200000001"
+    umo = "Banyan:GroupMessage:132292540"
     ev = _Ev(umo, uid="999", name="路人")
     target = p.personas.all()[1]
     out = json.loads(_run(p.persona_switch_tool(ev, persona=target.id)))
@@ -145,7 +176,7 @@ def test_persona_switch_denies_non_privileged():
 
 def test_persona_switch_not_found_lists_candidates():
     p = _tool_plugin()
-    ev = _Ev("Banyan:GroupMessage:200000001")
+    ev = _Ev("Banyan:GroupMessage:132292540")
     out = json.loads(_run(p.persona_switch_tool(
         ev, persona="绝对不存在的角色xyz")))
     assert out["success"] is False and out["error"] == "not_found"
@@ -155,7 +186,7 @@ def test_persona_switch_not_found_lists_candidates():
 
 def test_persona_switch_same_persona_is_noop():
     p = _tool_plugin()
-    umo = "Banyan:GroupMessage:200000001"
+    umo = "Banyan:GroupMessage:132292540"
     ev = _Ev(umo)
     first = _bind_start(p, umo)
     out = json.loads(_run(p.persona_switch_tool(ev, persona=first.id)))
@@ -165,7 +196,7 @@ def test_persona_switch_same_persona_is_noop():
 
 def test_persona_switch_applies_and_reenters():
     p = _tool_plugin()
-    umo = "Banyan:GroupMessage:200000001"
+    umo = "Banyan:GroupMessage:132292540"
     ev = _Ev(umo)
     old = _bind_start(p, umo)
     target = next(d for d in p.personas.all() if d.id != old.id)
@@ -184,8 +215,8 @@ def test_persona_switch_applies_and_reenters():
 
 def test_persona_switch_private_counts_as_privileged():
     p = _tool_plugin()
-    umo = "Banyan:FriendMessage:100000001"
-    ev = _Ev(umo, uid="100000001", private=True)
+    umo = "Banyan:FriendMessage:179778575"
+    ev = _Ev(umo, uid="179778575", private=True)
     old = _bind_start(p, umo)
     target = next(d for d in p.personas.all() if d.id != old.id)
     out = json.loads(_run(p.persona_switch_tool(ev, persona=target.id)))
@@ -204,7 +235,7 @@ def test_persona_switch_refuses_ungranted_persona():
     from core.persona_pool import PersonaPool  # noqa: PLC0415
 
     p = _tool_plugin()
-    umo = "Banyan:GroupMessage:200000001"
+    umo = "Banyan:GroupMessage:132292540"
     ev = _Ev(umo)
     old = _bind_start(p, umo)
     target = next(d for d in p.personas.all() if d.id != old.id)
@@ -219,6 +250,110 @@ def test_persona_switch_refuses_ungranted_persona():
     assert not p._spawned, "拒绝时不能重入"
 
 
+# ───────────────────────────────────── 记忆组内：拒绝单会话切换
+
+def test_persona_switch_refused_inside_group():
+    """组内会话调 persona_switch → group_locked，组人格/覆盖/重入全不动。
+
+    为什么必须拒绝（2026-11-22 16:40 实测事故）：`_persona_for` 里组人格优先级
+    高于会话覆盖，所以工具放行时改的**不是"这一个会话"** ——
+    `_apply_persona_switch` 会调 `groups.set_persona()`，整个 ADOFAI_Banyan
+    组 13 个会话一起从「火花」变成「昔涟」，群名片与对话历史也一起换了。
+    用户在私聊里只看到"换成功了"，完全不知道全组跟着变。
+    """
+    p = _tool_plugin()
+    umo = "Banyan:GroupMessage:132292540"
+    ev = _Ev(umo)
+    group_p = p.personas.all()[0]
+    other = next(d for d in p.personas.all() if d.id != group_p.id)
+    p.groups.create("G-lock", persona=group_p.id, instance="Banyan")
+    p.groups.assign(umo, "G-lock")
+    p._session_persona.set(umo, group_p.id)
+
+    out = json.loads(_run(p.persona_switch_tool(ev, persona=other.id)))
+    assert out["success"] is False, out
+    assert out["error"] == "group_locked", out
+    assert out["group"] == "G-lock", out
+    assert "记忆组" in out["message"], "拒绝理由要能让模型直接转述"
+
+    # 五条"什么都不该动"的证据
+    assert p.groups.persona_of("G-lock") == group_p.id, "组人格被改动了（事故重演）"
+    assert p._session_persona.get(umo) == group_p.id, "会话覆盖不该变"
+    assert p._persona_for(umo).id == group_p.id, "生效人格不该变"
+    assert not p._spawned, "拒绝时不能重入"
+    assert not p._persona_switch_notice.get(umo), "拒绝时不能写切换提醒"
+
+
+def test_persona_switch_group_target_already_current():
+    """目标 == 当前组人格 → 走 already_current 幂等分支，不该报 group_locked。
+
+    否则「确认一下现在是谁」这种调用会被当成被拒绝，体验反而不对。
+    """
+    p = _tool_plugin()
+    umo = "Banyan:GroupMessage:132292540"
+    ev = _Ev(umo)
+    group_p = p.personas.all()[0]
+    p.groups.create("G-same", persona=group_p.id, instance="Banyan")
+    p.groups.assign(umo, "G-same")
+
+    out = json.loads(_run(p.persona_switch_tool(ev, persona=group_p.id)))
+    assert out["success"] is True, out
+    assert out.get("already_current") is True, out
+    assert not p._spawned
+
+
+def test_persona_command_says_whole_group_when_in_group():
+    """命令入口保留「换全组」能力，但输出必须如实说明改的是整个组。
+
+    与工具侧的分工：命令是人类手动敲的、意图明确，所以不拦；但组人格优先级
+    高于会话覆盖，`_apply_persona_switch` 一样会改组 —— 旧文案「本会话人格
+    已切换为 X」会让用户以为只动了一个会话。
+    """
+    p = _tool_plugin()
+    p.persona_command = Neo.persona_command.__get__(p)
+    umo = "Banyan:GroupMessage:132292540"
+    group_p = p.personas.all()[0]
+    other = next(d for d in p.personas.all() if d.id != group_p.id)
+    p.groups.create("G-cmd", persona=group_p.id, instance="Banyan")
+    p.groups.assign(umo, "G-cmd")
+
+    ev = _CmdEv(umo, f"/persona {other.id}")
+    out = _run(_drain(p.persona_command(ev)))
+    body = "\n".join(str(x) for x in out)
+    assert "整个记忆组" in body and "G-cmd" in body, body
+    assert "本会话人格已切换为" not in body, body
+    # 能力保留：命令确实改了组人格
+    assert p.groups.persona_of("G-cmd") == other.id
+
+
+def test_persona_command_single_session_wording_outside_group():
+    """不在组内时仍走单会话文案（确认新分支没把正常路径吃掉）。"""
+    p = _tool_plugin()
+    p.persona_command = Neo.persona_command.__get__(p)
+    umo = "Banyan:GroupMessage:132292540"
+    old = _bind_start(p, umo)
+    other = next(d for d in p.personas.all() if d.id != old.id)
+    ev = _CmdEv(umo, f"/persona {other.id}")
+    out = _run(_drain(p.persona_command(ev)))
+    body = "\n".join(str(x) for x in out)
+    assert "本会话人格已切换为" in body, body
+    assert "整个记忆组" not in body, body
+
+
+def test_persona_switch_docstring_warns_group_lock_early():
+    """工具描述必须在**开头 140 字符内**写明组内会被拒。
+
+    两个理由：① 模型对描述开头最敏感，写在末尾容易被忽略；
+    ② ccn_debug 的 `/tools` 自省接口只回传描述前 140 字符
+    （main.py:946 的 `[:140]`），写在后面等于线上查不到、没法验证。
+    """
+    desc = (Neo.persona_switch_tool.__doc__ or "").strip()
+    assert "group_locked" in desc, desc
+    assert "记忆组" in desc, desc
+    head = desc[:140]
+    assert "group_locked" in head, f"应写在开头 140 字符内：{head!r}"
+
+
 def test_nsfw_not_suppressed_on_persona_switch_reenter():
     """切人格的重入是「用户对话的延续」，不该被强制关 NSFW。
 
@@ -231,15 +366,15 @@ def test_nsfw_not_suppressed_on_persona_switch_reenter():
 
     suppress = Neo._nsfw_suppressed
 
-    real = _Ev("Banyan:FriendMessage:100000001", private=True)
+    real = _Ev("Banyan:FriendMessage:179778575", private=True)
     assert suppress(real) is False, "真实消息不该压 NSFW"
 
     for src in ("proactive", "poke"):
-        ev = _Ev("Banyan:FriendMessage:100000001", private=True)
+        ev = _Ev("Banyan:FriendMessage:179778575", private=True)
         compat.mark_simulated(ev, source=src)
         assert suppress(ev) is True, f"{src} 是 bot 自己发起，应压掉 NSFW"
 
-    ev = _Ev("Banyan:FriendMessage:100000001", private=True)
+    ev = _Ev("Banyan:FriendMessage:179778575", private=True)
     compat.mark_simulated(ev, source="persona_switch")
     assert suppress(ev) is False, (
         "人格切换的重入是用户对话的延续，NSFW 必须跟会话参数走")
@@ -285,7 +420,7 @@ def test_not_found_candidates_filtered_by_instance():
     from core.persona_pool import PersonaPool  # noqa: PLC0415
 
     p = _tool_plugin()
-    umo = "Banyan:GroupMessage:200000001"
+    umo = "Banyan:GroupMessage:132292540"
     granted, denied = p.personas.all()[0], p.personas.all()[-1]
     assert granted.id != denied.id
 
@@ -316,7 +451,7 @@ def test_apply_group_to_session_skips_ungranted_persona():
 
     p = _tool_plugin()
     p.apply_group_to_session = Neo.apply_group_to_session.__get__(p)
-    umo = "Banyan:GroupMessage:200000001"
+    umo = "Banyan:GroupMessage:132292540"
     granted, denied = p.personas.all()[0], p.personas.all()[-1]
     p._session_persona.set(umo, granted.id)
 

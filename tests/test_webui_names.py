@@ -29,7 +29,6 @@ from core import webadmin  # noqa: E402
 from core.sessionmap import JsonMap  # noqa: E402
 
 from test_admin_api import _plugin  # noqa: E402
-import _env  # noqa: E402
 
 
 # ---------------------------------------------------------------- 事件替身
@@ -48,7 +47,7 @@ class _Ev:
     """够 `_note_identity` / `_impression_uid` 用的最小事件。"""
 
     def __init__(self, *, umo="Banyan:GroupMessage:1", gid="1",
-                 gname="星绘的秘密基地", uid="100000001", name="江一楠"):
+                 gname="星绘的秘密基地", uid="179778575", name="江一楠"):
         self.unified_msg_origin = umo
         self.message_obj = _MsgObj(gname)
         self._gid, self._uid, self._name = gid, uid, name
@@ -82,7 +81,7 @@ class _NameStub:
 def _neo():
     """拿到真的 `ChatCoreNeoPlugin` 类（只要能 import，不实例化）。"""
     sys.path.insert(0, str(PLUGIN.parent))
-    _APP = _env.app()
+    _APP = Path(r"I:\Program Files\AstrBot\backend\app")
     if _APP.is_dir():
         sys.path.insert(0, str(_APP))
     import importlib
@@ -98,11 +97,11 @@ def _neo():
 
 def test_group_label_uses_real_group_name():
     """标签顺序按用户要求：实例 → 群聊/私聊 → 名字。"""
-    names = {"100000001": "江一楠"}
-    members = {"p1": ["100000001", "100000002"]}
-    names["100000002"] = "星绘"
-    lab = webadmin._session_label("Banyan:GroupMessage:100000006", members,
-                                  names, {"Banyan:GroupMessage:100000006":
+    names = {"179778575": "江一楠"}
+    members = {"p1": ["179778575", "1841919157"]}
+    names["1841919157"] = "星绘"
+    lab = webadmin._session_label("Banyan:GroupMessage:1032083081", members,
+                                  names, {"Banyan:GroupMessage:1032083081":
                                           "星绘的秘密基地"})
     assert lab == "Banyan · 群聊 · 星绘的秘密基地", lab
 
@@ -110,14 +109,14 @@ def test_group_label_uses_real_group_name():
 def test_session_label_parts_are_structured():
     """前端要靠拆开的字段做对齐（实例补齐 + 等宽），不能只有一个字符串。"""
     lp = webadmin.session_label_parts(
-        "Sui:GroupMessage:100000004", {}, {},
-        {"Sui:GroupMessage:100000004": "AR-26710-1｜星晨伴月の极光夜空（壹）"})
+        "Sui:GroupMessage:644408460", {}, {},
+        {"Sui:GroupMessage:644408460": "AR-26710-1｜星晨伴月の极光夜空（壹）"})
     assert lp["instance"] == "Sui" and lp["kind"] == "群聊"
-    assert lp["sid"] == "100000004"
+    assert lp["sid"] == "644408460"
     assert lp["name"] == "AR-26710-1｜星晨伴月の极光夜空（壹）"
     assert lp["label"] == "Sui · 群聊 · AR-26710-1｜星晨伴月の极光夜空（壹）"
-    pv = webadmin.session_label_parts("Banyan:FriendMessage:100000001", {},
-                                      {"100000001": "想抱着艾卡睡觉"})
+    pv = webadmin.session_label_parts("Banyan:FriendMessage:179778575", {},
+                                      {"179778575": "想抱着艾卡睡觉"})
     assert pv["instance"] == "Banyan" and pv["kind"] == "私聊"
     assert pv["label"] == "Banyan · 私聊 · 想抱着艾卡睡觉"
     # 认不出来的 umo 原样返回，不炸
@@ -127,24 +126,24 @@ def test_session_label_parts_are_structured():
 def test_group_label_never_fakes_name_with_member_nicks():
     """取不到群名时必须**明说**，不能把成员昵称摆在名字的位置。
 
-    旧实现产出的是 `Banyan|群聊|100000006|江一楠、星绘 等2人` ——
+    旧实现产出的是 `Banyan|群聊|1032083081|江一楠、星绘 等2人` ——
     用户看到的就是"群昵称显示错误"。
     """
-    names = {"100000001": "江一楠", "100000002": "星绘"}
-    members = {"p1": ["100000001", "100000002"]}
-    lab = webadmin._session_label("Banyan:GroupMessage:100000006", members,
+    names = {"179778575": "江一楠", "1841919157": "星绘"}
+    members = {"p1": ["179778575", "1841919157"]}
+    lab = webadmin._session_label("Banyan:GroupMessage:1032083081", members,
                                   names, {})
     assert "江一楠" not in lab and "星绘" not in lab, lab
-    assert lab == "Banyan · 群聊 · 群 100000006（未取到群名）", lab
+    assert lab == "Banyan · 群聊 · 群 1032083081（未取到群名）", lab
 
 
 def test_private_label_uses_nickname():
-    lab = webadmin._session_label("Banyan:FriendMessage:100000001", {},
-                                  {"100000001": "★Leaked.翼龙☆"}, {})
+    lab = webadmin._session_label("Banyan:FriendMessage:179778575", {},
+                                  {"179778575": "★Leaked.翼龙☆"}, {})
     assert lab == "Banyan · 私聊 · ★Leaked.翼龙☆", lab
     # 没有昵称也不能崩，退回 QQ 号
-    assert webadmin._session_label("Banyan:FriendMessage:100000001", {}, {}, {}) \
-        == "Banyan · 私聊 · 100000001"
+    assert webadmin._session_label("Banyan:FriendMessage:179778575", {}, {}, {}) \
+        == "Banyan · 私聊 · 179778575"
 
 
 def test_group_name_survives_in_sessions_payload():
@@ -197,12 +196,12 @@ def test_junk_impression_files_still_listed_as_stale():
     这类才是真残留；私聊形态的归对方本人（另有专门用例）。
     """
     p = _plugin()
-    _imp(p.state.root, "Banyan_GroupMessage_100000006", msg_count=3)
+    _imp(p.state.root, "Banyan_GroupMessage_1032083081", msg_count=3)
     _imp(p.state.root, "42", sfw="有正文", updated=1)
     d = webadmin.build_sessions(p)
-    assert "Banyan_GroupMessage_100000006" in {
+    assert "Banyan_GroupMessage_1032083081" in {
         u["uid"] for u in d["stale_users"]}, d["stale_users"]
-    assert "Banyan_GroupMessage_100000006" not in {
+    assert "Banyan_GroupMessage_1032083081" not in {
         u["uid"] for u in d["users"]}
     assert d["users_with_impression"] == ["42"]
 
@@ -217,19 +216,19 @@ def test_users_expose_names_for_the_dropdown():
 
 
 def test_nickname_equal_to_qq_counts_as_unknown():
-    """平台偶尔把 QQ 号当昵称返回；显示成「100000005（100000005）」很蠢。"""
+    """平台偶尔把 QQ 号当昵称返回；显示成「806425073（806425073）」很蠢。"""
     assert webadmin._nick({"1": "1"}, "1") == ""
     assert webadmin._nick({"1": " 1 "}, "1") == ""
     assert webadmin._nick({"1": "小明"}, "1") == "小明"
     assert webadmin._nick({}, "1") == ""
     p = _plugin()
-    p._user_names.set("100000005", "100000005")
+    p._user_names.set("806425073", "806425073")
     d = webadmin.build_sessions(p)
-    u = [x for x in d["users"] if x["uid"] == "100000005"][0]
+    u = [x for x in d["users"] if x["uid"] == "806425073"][0]
     assert u["name"] == "", u
-    lab = webadmin._session_label("Banyan:FriendMessage:100000005", {},
+    lab = webadmin._session_label("Banyan:FriendMessage:806425073", {},
                                   p._user_names.as_dict(), {})
-    assert lab == "Banyan · 私聊 · 100000005", lab
+    assert lab == "Banyan · 私聊 · 806425073", lab
 
 
 # ---------------------------------------------------------------- 补名
@@ -255,7 +254,7 @@ class _Bot:
                     {"user_id": 44, "nickname": "44"},
                     {"user_id": 0}]
         if action == "get_friend_list":
-            return [{"user_id": 100000001, "nickname": "翼龙",
+            return [{"user_id": 179778575, "nickname": "翼龙",
                      "remark": "江一楠"}]
         return None
 
@@ -277,7 +276,7 @@ def test_refresh_names_fills_group_names_and_members():
     with tempfile.TemporaryDirectory() as td:
         p = _plugin()
         p.state.root = Path(td)
-        umo = "Banyan:GroupMessage:100000006"
+        umo = "Banyan:GroupMessage:1032083081"
         p.state.save(umo, "p1", "", p.state.load(umo, "p1", ""))
         bot = _Bot()
         p.context = _Ctx({"Banyan": _Inst(bot)})
@@ -290,7 +289,7 @@ def test_refresh_names_fills_group_names_and_members():
         assert p._user_names.get("43") == "小红"
         assert "44" not in p._user_names.as_dict(), p._user_names.as_dict()
         assert "0" not in p._user_names.as_dict()
-        assert p._user_names.get("100000001") == "江一楠"    # 好友备注优先
+        assert p._user_names.get("179778575") == "江一楠"    # 好友备注优先
         assert not r["errors"], r["errors"]
         # 群列表没给 → 回退到逐群 get_group_info
         assert any(a == "get_group_info" for a, _ in bot.calls), bot.calls
@@ -438,7 +437,7 @@ def test_note_identity_records_user_and_group():
     with tempfile.TemporaryDirectory() as td:
         stub = _NameStub(Path(td))
         Neo._note_identity(stub, _Ev())
-        assert stub._user_names.get("100000001") == "江一楠"
+        assert stub._user_names.get("179778575") == "江一楠"
         assert stub._group_names.get("Banyan:GroupMessage:1") == "星绘的秘密基地"
 
 
@@ -447,8 +446,8 @@ def test_impression_uid_private_falls_back_to_sender():
     Neo = _neo()
     with tempfile.TemporaryDirectory() as td:
         stub = _NameStub(Path(td))
-        ev = _Ev(umo="Banyan:FriendMessage:100000001", gid="", uid="100000001")
-        assert Neo._impression_uid(stub, ev, "", ev.unified_msg_origin) == "100000001"
+        ev = _Ev(umo="Banyan:FriendMessage:179778575", gid="", uid="179778575")
+        assert Neo._impression_uid(stub, ev, "", ev.unified_msg_origin) == "179778575"
         # 群聊有 uid 时原样用
         assert Neo._impression_uid(stub, ev, "42", "u") == "42"
         # 连 sender 都取不到才退回 umo（合成事件）
@@ -505,7 +504,7 @@ def test_import_legacy_names_fills_missing_only():
             "g:Banyan:1": ["旧群名", 1788346263.0],
             "g:Banyan:2": ["只有旧环境有的群", 1788346263.0],
             "ml:Banyan:1": [{"42": "小明", "43": "小红", "44": "44"}],
-            "u:Banyan:100000001": ["★Leaked.翼龙☆", 1788346263.0],
+            "u:Banyan:179778575": ["★Leaked.翼龙☆", 1788346263.0],
         })
         stub = _NameStub(tmp)
         # 实时已经拿到的：不许被旧的覆盖
@@ -521,13 +520,13 @@ def test_import_legacy_names_fills_missing_only():
             paths_mod.LEGACY_NAME_CACHE = orig
 
         assert r["groups"] == 1, r          # 只补了群 2
-        assert r["users"] == 2, r           # 43 与 100000001；42 已知道，44 的名字=QQ
+        assert r["users"] == 2, r           # 43 与 179778575；42 已知道，44 的名字=QQ
         assert stub._group_names.get("Banyan:GroupMessage:1") == "新群名"
         assert stub._group_names.get("Banyan:GroupMessage:2") == "只有旧环境有的群"
         assert stub._user_names.get("42") == "新昵称"      # 没被覆盖
         assert stub._user_names.get("43") == "小红"
         assert stub._user_names.get("44") is None          # 昵称=QQ 不算昵称
-        assert stub._user_names.get("100000001") == "★Leaked.翼龙☆"
+        assert stub._user_names.get("179778575") == "★Leaked.翼龙☆"
 
 
 def test_import_legacy_names_is_self_healing_and_fail_open():

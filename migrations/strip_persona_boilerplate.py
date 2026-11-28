@@ -19,13 +19,9 @@
 from __future__ import annotations
 
 import pathlib
-import os
 
-PLUGIN = pathlib.Path(__file__).resolve().parent.parent
-# 人格池：<data>/plugin_data/chatcore_neo/personas（从插件位置推导，不写死盘符）
-BASE = pathlib.Path(os.environ.get("CHATCORE_PERSONAS")
-                    or PLUGIN.parent.parent / "plugin_data" / "chatcore_neo"
-                    / "personas")
+BASE = pathlib.Path(
+    r"i:\Program Files\AstrBot\Astrbot_Env\.new_env\data\plugin_data\chatcore_neo\personas")
 
 # 场景硬编码句（长的先替换，避免留下残句）
 SCENE_SENTENCES = [

@@ -558,6 +558,8 @@ canvas#gcanvas:active{cursor:grabbing}
 <section id="tab-persona-pool"></section>
       <section id="tab-characters"></section>
       <section id="tab-state"></section>
+<section id="tab-age-guard"></section>
+      <section id="tab-style-bank"></section>
       <section id="tab-impression"></section>
       <section id="tab-memory"></section>
       <section id="tab-graph"></section>
@@ -955,6 +957,8 @@ const TABS = [
   ["interactions",    "输出与交互", "分段提示词、戳一戳、连发合并、TTS 开关"],
   ["attention",       "注意力",   "每个会话当前的接话概率拆解与判定统计"],
   ["state",           "状态",     "好感度/情绪/淫乱度/恶堕值，以及状态日志"],
+  ["age-guard",       "年龄线",   "上游年龄闸：什么会被判为拒答、什么会被改成成年"],
+  ["style-bank",    "风格",     "像谁写：风格卡 + 用词表 + 场景样例"],
   ["memory",          "记忆条目", "固化后的记忆条目，以及双路召回实测"],
   ["graph",           "知识图谱", "实体与关系网络，点节点看邻居与关联条目"],
   ["impression",      "用户印象", "按用户自动总结的印象，可人工覆写"],
@@ -967,7 +971,7 @@ const GROUPS = [
   {id: "overview", label: "总览", subs: ["overview", "cleanup"]},
   {id: "instance", label: "实例", subs: ["instances", "persona-pool", "characters", "groups", "config"]},
   {id: "persona",  label: "人格", subs: ["personas", "preview", "doctor"]},
-  {id: "dialog",   label: "对话", subs: ["session-params", "proactive", "interactions", "attention", "state"]},
+  {id: "dialog",   label: "对话", subs: ["session-params", "proactive", "interactions", "attention", "state", "age-guard", "style-bank"]},
   {id: "memory",   label: "记忆", subs: ["memory", "graph", "impression"]},
   {id: "system",   label: "系统", subs: ["config-template", "raw", "diagnostics"]},
 ];
@@ -982,7 +986,9 @@ const SUB_SECTION = {"config-template": "config"};
 const SUB_GLOBAL = ["personas", "persona-pool", "preview", "doctor",
                     "config-template", "raw", "diagnostics",
                     "cleanup", "instances", "session-params", "proactive",
-                    "state", "impression"];
+                    "state", "impression",
+                    // 年龄线是**全局**配置（写插件配置本体，不分实例）
+                    "age-guard", "style-bank"];
 
 let ACTIVE = "overview";    // 当前"段"（section id）
 let SUB = "overview";       // 当前子页（导航高亮用）
@@ -1956,7 +1962,7 @@ LOADERS.impression = async function(el){
     + defList.length + ' 人）</span>'
     + '<select id="impUid"></select></label>'
     + '<label class="f" id="impUidManualWrap" style="display:none"><span>手动输入 QQ</span>'
-    + '<input id="impUidManual" placeholder="如 100000001"></label>'
+    + '<input id="impUidManual" placeholder="如 179778575"></label>'
     + '<div class="fix"><button class="primary" id="btnLoadImp" title="读取该用户的印象">读取</button></div>'
     + '<div class="fix"><button class="danger" id="btnResetImp"'
     + ' title="把轮数计数清零，下次满足阈值时会重新总结">重置轮数计数</button></div>'
@@ -3134,8 +3140,39 @@ LOADERS["session-params"] = async function(el){
   const modes = d.modes || [];
   const rulesDef = d.rules || [];
   const rows = d.rows || [];
+  const personas = sortedByName(d.personas || [], function(p){ return p.name; });
+  const pInst = d.persona_instances || {};
+  const pById = {};
+  personas.forEach(function(p){ pById[p.id] = p; });
   const byUmo = {};
   rows.forEach(function(r){ byUmo[r.umo] = r; });
+
+  function availPersonaSet(inst){
+    const m = pInst[inst];
+    if (!m || m.unrestricted) return null;
+    return new Set(m.available || []);
+  }
+  function personaSelectOpts(pinfo){
+    const info = pinfo || {};
+    const inst = info.inst || "";
+    const cur = info.override || "";
+    const eff = info.effective || "";
+    const defId = info.default || "";
+    const defName = defId ? ((pById[defId] && pById[defId].name) || defId) : "";
+    const inheritText = info.locked
+      ? ("记忆组「" + (info.group || "") + "」：" + ((pById[eff] && pById[eff].name) || eff || "未设置"))
+      : (defName ? ("继承（默认：" + defName + "）") : "继承（实例默认）");
+    const allow = availPersonaSet(inst);
+    const list = personas.filter(function(p){
+      return !allow || allow.has(p.id) || p.id === cur || p.id === eff;
+    });
+    return '<option value="">' + esc(inheritText) + '</option>'
+      + list.map(function(p){
+        const sel = info.locked ? (p.id === eff) : (p.id === cur);
+        return '<option value="' + esc(p.id) + '"' + (sel ? ' selected' : '') + '>'
+          + esc(p.name) + '</option>';
+      }).join("");
+  }
 
   function modeOpts(ov, priv, r){
     const cur = ov && ov.mode != null ? String(ov.mode) : "";
@@ -3163,10 +3200,22 @@ LOADERS["session-params"] = async function(el){
   function rowHtml(u, row){
     const ov = row.override || {};
     const r = row.resolve || {};
+    const pinfo = row.persona || {};
+    const locked = Boolean(pinfo.locked);
+    const pTitle = locked
+      ? ("已加入记忆组「" + (pinfo.group || "") + "」，人格已锁定由记忆组统一控制，不允许在此单独修改")
+      : ("当前生效：" + (pinfo.effective_name || pinfo.effective || "—") + "；选「继承」恢复默认");
+    const personaCell = '<div style="display:flex;align-items:center;gap:4px">'
+      + '<select class="sp-persona"' + (locked ? ' disabled' : '')
+      + ' title="' + esc(pTitle) + '" style="max-width:170px">'
+      + personaSelectOpts(pinfo) + '</select>'
+      + (locked ? '<span class="tag" style="font-size:10px;white-space:nowrap" title="' + esc(pTitle) + '">🔒 组锁定</span>' : '')
+      + '</div>';
     return '<tr data-umo="' + esc(u) + '">'
       + '<td class="mono" style="font-size:11.5px" title="' + esc(u) + '">' + esc(sessLabel(u))
       + (r.overridden ? ' <span class="tag topic" style="font-size:10px">已覆盖</span>' : '') + '</td>'
       + '<td>' + (row.is_private ? "私聊" : "群聊") + '</td>'
+      + '<td>' + personaCell + '</td>'
       + '<td><select class="sp-mode">' + modeOpts(ov, row.is_private, r) + '</select></td>'
       + '<td class="sp-rules">' + ruleBoxes(ov) + '</td>'
       + '<td class="hint" style="font-size:11px">' + esc(r.mode_label || "—")
@@ -3183,6 +3232,7 @@ LOADERS["session-params"] = async function(el){
     }).join("") || '<option value="">（无会话）</option>';
     return '<tr class="sp-add">'
       + '<td><select class="sp-add-sess">' + opts + '</select></td>'
+      + '<td class="hint">—</td>'
       + '<td class="hint">—</td>'
       + '<td><select class="sp-mode">' + modeOpts(null, false) + '</select></td>'
       + '<td>' + ruleBoxes(null) + '</td>'
@@ -3202,9 +3252,12 @@ LOADERS["session-params"] = async function(el){
   }
   function rebuildRow(u, row){
     const tr = el.querySelector('tr[data-umo="' + (u || "__none__") + '"]');
-    if (tr) tr.closest("tbody").replaceChild(
-      (function(){ const td = document.createElement("tbody");
-                   td.innerHTML = rowHtml(u, row); return td.firstChild; })(), tr);
+    if (tr) {
+      const ntr = (function(){ const td = document.createElement("tbody");
+                   td.innerHTML = rowHtml(u, row); return td.firstChild; })();
+      tr.closest("tbody").replaceChild(ntr, tr);
+      bindRowEvents(ntr);
+    }
   }
   const tableRows = rows.map(function(r){ return rowHtml(r.umo, r); }).join("");
   /* 分会话特权卡片：全局名单 + 覆盖表 + 新增/修改 + 各会话生效总览 */
@@ -3295,24 +3348,25 @@ LOADERS["session-params"] = async function(el){
       + '<h2>多人格同台<span class="hint">接口不可用 —— 插件代码已更新但未重载，'
       + '请到 AstrBot 插件管理「重载」本插件后刷新本页</span></h2></div>');
   el.innerHTML =
-    '<div class="card"><h2>会话发言参数'
-    + '<span class="hint">发言模式：剧情向=括号描写/可换行；纯信息=同群聊格式。'
+    '<div class="card"><h2>会话设置（单会话人格 / 发言模式 / 规则）'
+    + '<span class="hint">单会话人格：独立会话可直接改，改动立即切换并隔离对话上下文；<b>已加入记忆组的会话已锁定</b>（请到「记忆组」修改）。'
+    + '发言模式：剧情向=括号描写/可换行；纯信息=同群聊格式。'
     + '额外规则：NSFW（当前仅此一项）。'
     + '<b>类型默认</b>：群聊 = 纯信息 + NSFW 关；私聊 = 跟随该实例配置的「私聊默认发言模式」'
     + '（当前播放：见下拉里的「继承（全局：…）」）+ NSFW 开。'
     + '没单独设置过的会话就按这个走，「实际生效」列是解析后的结果；'
     + '改动即保存生效，操作列「清除」= 回到类型默认</span></h2>'
     + '<div class="body tight"><div class="scroll fill-h2"><table>'
-    + '<thead><tr><th>会话</th><th>类型</th><th>发言模式</th><th>额外规则</th>'
+    + '<thead><tr><th>会话</th><th>类型</th><th>单会话人格</th><th>发言模式</th><th>额外规则</th>'
     + '<th>实际生效</th><th>操作</th></tr></thead><tbody>'
-    + (tableRows || '<tr><td colspan="6" class="empty">还没有可配置的会话</td></tr>')
+    + (tableRows || '<tr><td colspan="7" class="empty">还没有可配置的会话</td></tr>')
     + addRowHtml()
     + '</tbody></table></div></div></div>'
     + prHtml
     + csHtml;
   countUpAll(el);
 
-  // 发言模式 / NSFW 改动即保存：改完直接落库并刷新「实际生效」列。
+  // 发言模式 / NSFW / 单会话人格改动即保存：改完直接落库并刷新对应行。
   // 只有"新增覆盖"需要按钮（要先选会话）。
   async function saveRow(tr){
     const u = tr.getAttribute("data-umo");
@@ -3323,19 +3377,46 @@ LOADERS["session-params"] = async function(el){
     const nr = (d2.rows || []).filter(function(r){ return r.umo === u; })[0];
     if (nr) {
       byUmo[u] = nr;
-      const cell = tr.querySelector("td:nth-child(5)");
+      const cell = tr.querySelector("td:nth-child(6)");
       if (cell) cell.innerHTML = esc(nr.resolve && nr.resolve.mode_label || "—")
         + " · " + (nr.resolve && nr.resolve.nsfw ? "NSFW 开" : "NSFW 关");
     }
     toast("已保存「" + sessLabel(u) + "」的发言参数");
   }
-  el.querySelectorAll('tr[data-umo] .sp-mode, tr[data-umo] .sp-rule')
-    .forEach(function(inp){
-      inp.addEventListener("change", async function(e){
+  async function savePersonaRow(tr, sel){
+    const u = tr.getAttribute("data-umo");
+    if (!u) return;
+    const pid = sel.value;
+    const prev = (byUmo[u] && byUmo[u].persona && byUmo[u].persona.override) || "";
+    try {
+      const d2 = await post("/session-params/persona", {umo: u, persona: pid});
+      const nr = (d2.rows || []).filter(function(r){ return r.umo === u; })[0];
+      if (nr) {
+        byUmo[u] = nr;
+        rebuildRow(u, nr);
+      }
+      const effName = (nr && nr.persona && (nr.persona.effective_name || nr.persona.effective)) || "默认";
+      toast("已切换「" + sessLabel(u) + "」的人格：" + effName);
+    } catch (err) {
+      sel.value = prev;
+      throw err;
+    }
+  }
+  function bindRowEvents(root){
+    root.querySelectorAll('.sp-mode, .sp-rule').forEach(function(inp){
+      inp.addEventListener("change", async function(){
         try { await saveRow(inp.closest("tr")); }
         catch (err) { toast(err && err.message ? err.message : String(err), true); }
       });
     });
+    root.querySelectorAll('.sp-persona').forEach(function(sel){
+      sel.addEventListener("change", async function(){
+        try { await savePersonaRow(sel.closest("tr"), sel); }
+        catch (err) { toast(err && err.message ? err.message : String(err), true); }
+      });
+    });
+  }
+  el.querySelectorAll('tr[data-umo]').forEach(bindRowEvents);
 
   el.querySelectorAll("button").forEach(function(btn){
     btn.addEventListener("click", async function(e){
@@ -3343,18 +3424,18 @@ LOADERS["session-params"] = async function(el){
         if (btn.classList.contains("sp-clear")) {
           const u = btn.closest("tr").getAttribute("data-umo");
           if (!(await askConfirm("清除「" + sessLabel(u) + "」的发言参数覆盖，恢复类型默认？"))) return;
-          await post("/session-params/clear", {umo: u});
+          const d2 = await post("/session-params/clear", {umo: u});
           toast("已清除「" + sessLabel(u) + "」的覆盖");
-          rebuildRow(u, byUmo[u]);
+          const nr = (d2.rows || []).filter(function(r){ return r.umo === u; })[0];
+          if (nr) { byUmo[u] = nr; rebuildRow(u, nr); }
         } else if (btn.classList.contains("sp-add-btn")) {
           const addTr = btn.closest("tr.sp-add");
           const sel = addTr.querySelector(".sp-add-sess");
           const u = sel && sel.value;
           if (!u) throw new Error("请先选择要添加的会话");
           const v = readRow(addTr);
-          await post("/session-params/set", {umo: u, values: v || {}});
+          const d2 = await post("/session-params/set", {umo: u, values: v || {}});
           toast("已添加「" + sessLabel(u) + "」的发言参数");
-          const d2 = await get("/session-params");
           const nr = (d2.rows || []).filter(function(r){ return r.umo === u; })[0];
           if (nr) { byUmo[u] = nr; rebuildRow(u, nr); }
         } else if (btn.classList.contains("pr-clear")) {
@@ -3762,7 +3843,26 @@ function cfgControl(it, value){
   const spec = it.spec, k = it.key;
   const hidAttr = ' data-cond="' + esc(k) + '"';
   let ctl = "";
-  if (spec.type === "bool") {
+  if (spec._special === "select_provider") {
+    // `select_provider` 项（记忆固化 / 印象判定 / 剧情大纲…）走下拉：
+    // 数据源是 `/config` 回的 providers（只含能当子代理的 chat provider）。
+    // 当前值不在列表里时**补一个 option**，否则一次保存就会把它悄悄改成空。
+    const provs = (window.__CFG_PROVIDERS__ || []).slice();
+    const curVal = value == null ? "" : String(value);
+    if (curVal && provs.indexOf(curVal) < 0) provs.unshift(curVal);
+    const opts = ['<option value=""' + (curVal ? '' : ' selected') + '>'
+      + '（留空＝沿用「记忆固化」的模型）</option>'].concat(
+      provs.map(function(p){
+        return '<option value="' + esc(p) + '"'
+          + (p === curVal ? ' selected' : '') + '>' + esc(p) + '</option>';
+      })).join("");
+    ctl = '<select id="cfg-' + esc(k) + '">' + opts + '</select>';
+    if (!provs.length) {
+      // 拿不到 provider 列表（框架接口不可用）→ 退回文本框，别把用户卡死
+      ctl = '<input type="text" id="cfg-' + esc(k) + '" value="'
+        + esc(curVal) + '" placeholder="如 强强/cnbseek-flash">';
+    }
+  } else if (spec.type === "bool") {
     ctl = '<input type="checkbox" id="cfg-' + esc(k) + '"'
       + (value ? ' checked' : '') + ' style="width:auto;height:18px;width:18px">';
   } else if (Array.isArray(spec.options)) {
@@ -3848,6 +3948,7 @@ LOADERS.config = async function(el){
   if (!tmpl && curInst) window.__CFG_INST__ = curInst;
   const schema = d.schema || {}, current = d.current || {};
   window.__CFG_SCHEMA__ = schema;
+  window.__CFG_PROVIDERS__ = d.providers || [];   // select_provider 下拉的数据源
   const built = buildCfgSections(schema, current);
   if (built.sections.length) built.applyRecalc(current);
   const cards = built.sections.map(function(s){
@@ -3942,7 +4043,236 @@ LOADERS.config = async function(el){
 /* 「默认参数模板」复用配置渲染（只认 __CFG_VIEW__ 切模板模式） */
 LOADERS["config-template"] = function(el){ return LOADERS.config(el); };
 
+/* ── 年龄线（年龄口径守卫，判据/改写逻辑在 core/age_guard.py） ──
+ * 这一页只做三件事：
+ *   ① 开关与参数（**全局**配置：写插件配置本体，顶部实例作用域对它无效）；
+ *   ② 只读展示"现在拦什么"：默认线索词表 + 拒答判据摘要；
+ *   ③ 只读列出"哪些人格卡会被上调年龄"——否则用户改完开关也不知道在改谁。 */
+LOADERS["age-guard"] = async function(el){
+  const d = await get("/age_guard");
+  const c = d.current || {}, rf = d.refusal || {};
+  const cues = (d.cue_words || []).map(function(w){
+    return '<span class="tag">' + esc(w) + '</span>';
+  }).join("");
+  const list = function(arr){
+    return (arr || []).map(function(x){ return '<li>' + esc(x) + '</li>'; }).join("");
+  };
+  const under = d.personas_under_floor || [];
+  const underHtml = under.length
+    ? under.map(function(p){
+        return '<span class="tag fact">' + esc(p.name || p.id)
+          + '（' + esc(p.age) + ' 岁）</span>';
+      }).join("")
+    : '<span class="hint">（没有：人格卡里写的都是成年年龄）</span>';
+  function row(label, ctl, hint){
+    return '<div class="cfg-item"><label class="f"><span>' + esc(label) + '</span>'
+      + ctl
+      + (hint ? '<div class="hint" style="margin-top:4px">' + esc(hint) + '</div>' : '')
+      + '</label></div>';
+  }
+  el.innerHTML =
+    '<div class="card"><h2>年龄口径守卫'
+    + '<span class="hint">上游（grok 系）有一道硬年龄闸：正文里出现「&lt;21 岁」的口径'
+    + '就直接拒答。开启后，本轮回复只要被判定为安全拒答，插件就把年龄口径改成成年、'
+    + '<b>重问一次</b>；失败就把原拒答原样交回（不会变成空回复）。这些设置是<b>全局</b>的。</span>'
+    + '<span class="spacer"></span>'
+    + '<button class="primary" id="agSave" title="保存这些设置（全局生效）">保存并生效</button>'
+    + '</h2><div class="body">'
+    + row("启用守卫",
+        '<input type="checkbox" id="agEnabled" style="width:18px;height:18px"'
+        + (c.age_guard_enabled ? ' checked' : '') + '>',
+        "关掉 = 完全不干预这一轮，拒答原样发出。只在「模型自己按安全策略拒答」时才会动手，普通回复一个字都不改。")
+    + row("仅 grok 模型启用",
+        '<input type="checkbox" id="agOnlyGrok" style="width:18px;height:18px"'
+        + (c.age_guard_only_grok ? ' checked' : '') + '>',
+        "年龄闸是 grok 系特有的：同一段 prompt 给别家模型根本不拒。开着时只在模型名含「grok」的会话上工作；关掉则任何模型都启用。取不到本轮模型名时一律不启用（宁可不跑，也不误伤别的模型）。")
+    + row("默认年龄",
+        '<input type="number" id="agAge" min="21" max="99" step="1" value="'
+        + esc(c.age_guard_default_age) + '">',
+        "先从当前人格卡正文里抽年龄（支持「26岁」「二十六岁」「年龄：26」）；抽不到、或抽到的小于 21（视为没写）才用这个数字。")
+    + row("改写模型（只填模型名）",
+        '<input type="text" id="agModel" value="'
+        + esc(c.age_guard_rewrite_model || '') + '" placeholder="deepseek-v4.1-flash">',
+        "provider 用当前会话正在用的那个。当前 provider 不认这个模型名时会打一条警告，退回它自己的默认模型再试一次；仍失败就跳过改写。")
+    + row("额外年龄线索词",
+        '<textarea id="agCues" rows="3" placeholder="逗号或换行分隔，如：狐耳，雌小鬼">'
+        + esc(c.age_guard_extra_cues || '') + '</textarea>',
+        "只用来<b>追加</b>：下面那份默认词表改不了。命中任一线索词的句子会被改写。")
+    + row("保留娇小/脸嫩等外形词",
+        '<input type="checkbox" id="agKeepYoung" style="width:18px;height:18px"'
+        + (c.age_guard_keep_young_descriptors ? ' checked' : '') + '>',
+        "开：改写时「娇小」「脸嫩」「骨架小」照抄保留（它们是体型描写，不是年龄）。关：允许换成中性描写。")
+    + row("连人格文本一起上调",
+        '<input type="checkbox" id="agAgeUp" style="width:18px;height:18px"'
+        + (c.age_guard_age_up_persona ? ' checked' : '') + '>',
+        "人格卡写着「16 岁女高中生」时，只改用户那句没用（模型同时看到 16 和 22，照样拒）。开启后重试那一次会把 system prompt 里低于 21 岁的年龄表述上调成成年。")
+    + row("上调几处",
+        '<select id="agAgeUpMode">'
+        + '<option value="first"' + (c.age_guard_age_up_mode === 'all' ? '' : ' selected') + '>只改第一处（first）</option>'
+        + '<option value="all"' + (c.age_guard_age_up_mode === 'all' ? ' selected' : '') + '>全部改（all）</option>'
+        + '</select>',
+        "first：只改全文中最早出现的那处低龄表述 —— canonical 年龄通常在卡开头，早年经历（「四岁那年确诊…」）在后面，不会被抹平。all：全改（同一段里可能出现多个「22 岁那年」）。两种都不动 ≥21 的数字。")
+    + row("超长消息不改写（字数）",
+        '<input type="number" id="agMaxChars" min="0" max="20000" step="100" value="'
+        + esc(c.age_guard_max_chars) + '">',
+        "本轮用户消息超过这个字数就不改写（成本高、收益低），直接按原句重问。0 = 不设上限。")
+    + row("流式下也守住（首段暂扣）",
+        '<input type="checkbox" id="agStreamGuard" style="width:18px;height:18px"'
+        + (c.age_guard_stream_guard ? ' checked' : '') + '>',
+        "流式是边收边发的，拒答一旦发出去就收不回来 —— 不开这个，流式开着时守卫等于没用。开启后先扣住开头一小段判一次：判为拒答就整段扣下、改发重问的正文；判为正常就照原节奏发出去。")
+    + row("暂扣多少字再判",
+        '<input type="number" id="agSniffChars" min="0" max="5000" step="20" value="'
+        + esc(c.age_guard_sniff_chars) + '">',
+        "攒够这么多字就判一次。太小容易在句子中间切断，太大等于开头一直不发。0 = 来第一个分片就判。")
+    + row("暂扣最多等多少秒",
+        '<input type="number" id="agSniffTimeout" min="0" max="600" step="10" value="'
+        + esc(c.age_guard_sniff_timeout) + '">',
+        "从流开始算起，超过这个秒数就不再等攒够字数，来了分片就判。0 = 不看时间，只按字数判。")
+    + '</div></div>'
+    + '<div class="card"><h2>默认年龄线索词（只读）'
+    + '<span class="hint">命中这些词的句子会被判为「有年龄线索」，与上面追加的词合并使用</span>'
+    + '</h2><div class="body"><div>' + cues + '</div>'
+    + '<div class="hint" style="margin-top:8px">另外：一条消息里<b>没有任何「≥21 岁」的成年锚点</b>时，即使没有线索词也会改写。</div>'
+    + '</div></div>'
+    + '<div class="card"><h2>拒答判据（只读）'
+    + '<span class="hint">判据本体在 core/output.py::is_safety_refusal：「强特征」任意位置命中；'
+    + '「弱特征」只在整段 ≤' + esc(rf.weak_max_len) + ' 字时才判</span>'
+    + '</h2><div class="body">'
+    + '<div class="hint" style="margin-bottom:6px">强特征（任何长度都命中）</div>'
+    + '<ul style="margin:0 0 12px 18px;padding:0;line-height:1.9">' + list(rf.strong) + '</ul>'
+    + '<div class="hint" style="margin-bottom:6px">弱特征（仅短段，≤' + esc(rf.weak_max_len) + ' 字）</div>'
+    + '<ul style="margin:0 0 0 18px;padding:0;line-height:1.9">' + list(rf.weak) + '</ul>'
+    + '</div></div>'
+    + '<div class="card"><h2>人格卡里的低龄表述（只读）'
+    + '<span class="hint">这些卡的正文里出现低于 21 岁的年龄数字（含「四岁那年」这类早年经历，'
+    + '不代表角色现在未成年）。重试那一次会按上面「上调几处」的口径处理</span>'
+    + '<span class="spacer"></span>'
+    + '<span class="pill' + (under.length ? '' : ' off') + '">' + under.length + ' 个</span>'
+    + '</h2><div class="body">'
+    + kvGrid([["已拯救的拒答", (d.stats || {}).ageguard_retries || 0, ""]])
+    + '<div style="margin-top:10px">' + underHtml + '</div>'
+    + '</div></div>';
+
+  on("agSave", "click", function(e){
+    busy(e.target, async function(){
+      const num = function(id, dflt){
+        const v = parseInt(val(id), 10);
+        return isNaN(v) ? dflt : v;
+      };
+      const box = function(id){
+        const x = document.getElementById(id);
+        return !!(x && x.checked);
+      };
+      const r = await post("/age_guard", {values: {
+        age_guard_enabled: box("agEnabled"),
+        age_guard_only_grok: box("agOnlyGrok"),
+        age_guard_default_age: num("agAge", 22),
+        age_guard_rewrite_model: val("agModel").trim(),
+        age_guard_extra_cues: val("agCues"),
+        age_guard_keep_young_descriptors: box("agKeepYoung"),
+        age_guard_age_up_persona: box("agAgeUp"),
+        age_guard_age_up_mode: val("agAgeUpMode") === "all" ? "all" : "first",
+        age_guard_max_chars: num("agMaxChars", 2000),
+        age_guard_stream_guard: box("agStreamGuard"),
+        age_guard_sniff_chars: num("agSniffChars", 220),
+        age_guard_sniff_timeout: parseFloat(val("agSniffTimeout"))
+      }});
+      const n = (r.current || {}).age_guard_default_age;
+      toast("年龄线设置已保存（默认年龄 " + n + " 岁）");
+    });
+  });
+};
+
 /* ── 原始数据 ── */
+
+/* ---- 风格库：风格卡 / 用词表 / 样例 ---- */
+LOADERS["style-bank"] = async function(el){
+  const d = await get("/style_bank");
+  const ex = d.exemplars || [];
+  function row(label, ctl, hint){
+    return '<div class="cfg-item"><label class="f"><span>' + esc(label) + '</span>'
+      + ctl + (hint ? '<div class="hint" style="margin-top:4px">' + esc(hint) + '</div>' : '')
+      + '</label></div>';
+  }
+  function exBlock(e, i){
+    return '<div class="cfg-item" data-ex="' + i + '">'
+      + '<label class="f"><span>样例 ' + (i + 1) + '</span>'
+      + '<input type="checkbox" class="sbExOn" style="width:18px;height:18px"'
+      + (e.enabled === false ? '' : ' checked') + '> 启用&nbsp;&nbsp;'
+      + '<input type="text" class="sbExTags" value="'
+      + esc((e.tags || []).join(',')) + '" placeholder="标签：亲吻,过程" style="width:220px">'
+      + '</label>'
+      + '<textarea class="sbExText" rows="3" style="width:100%;margin-top:6px">'
+      + esc(e.text || '') + '</textarea></div>';
+  }
+  el.innerHTML =
+    '<div class="card"><h2>风格库'
+    + '<span class="hint">只在 NSFW 会话生效：把风格卡、用词表、按场景挑的样例追加到 system prompt 末尾。'
+    + '样例只示范句式与密度，不照抄内容。</span><span class="spacer"></span>'
+    + '<button class="primary" id="sbSave">保存并生效</button></h2><div class="body">'
+    + row("启用风格库",
+        '<input type="checkbox" id="sbEnabled" style="width:18px;height:18px"'
+        + (d.enabled ? ' checked' : '') + '>',
+        "关掉后只注入原来的露骨内容规范，不加卡/词表/样例。")
+    + row("每轮注入几条样例",
+        '<input type="number" id="sbN" min="0" max="5" step="1" value="' + esc(d.exemplars_n) + '">',
+        "按用户消息里的场景标签优先挑；0 = 只注入卡与词表。")
+    + row("风格块总长上限",
+        '<input type="number" id="sbCap" min="300" max="4000" step="50" value="' + esc(d.max_chars) + '">',
+        "超出时先砍样例、再砍词表；风格卡永不截断。")
+    + row("只给这些模型注入（关键词）",
+        '<input type="text" id="sbModels" value="' + esc(d.model_keywords == null ? 'deepseek' : d.model_keywords) + '"'
+        + ' placeholder="deepseek, kimi" style="width:260px">',
+        "逗号/空格/换行分隔，大小写不敏感；模型名包含任意一个才注入。留空 = 不限制模型。")
+    + '</div></div>'
+    + '<div class="card"><h2>风格卡<span class="hint">硬规则，永不截断</span></h2><div class="body">'
+    + '<textarea id="sbCard" rows="10" style="width:100%">' + esc(d.card || '') + '</textarea>'
+    + '</div></div>'
+    + '<div class="card"><h2>用词表<span class="hint">替换表 + 禁句</span></h2><div class="body">'
+    + '<textarea id="sbLex" rows="10" style="width:100%">' + esc(d.lexicon || '') + '</textarea>'
+    + '</div></div>'
+    + '<div class="card"><h2>样例<span class="hint">按标签挑：亲吻 / 过程 / 高潮 / 事后 / 情绪 / 羞耻</span>'
+    + '<span class="spacer"></span><button id="sbAdd">+ 新增样例</button></h2><div class="body">'
+    + (ex.length ? ex.map(exBlock).join('') : '<div class="hint">还没有样例。</div>')
+    + '</div></div>';
+
+  on("sbAdd", "click", function(){
+    const body = el.querySelectorAll('.card')[3].querySelector('.body');
+    const n = el.querySelectorAll('[data-ex]').length;
+    body.insertAdjacentHTML('beforeend', exBlock({enabled: true, tags: [], text: ''}, n));
+  });
+
+  on("sbSave", "click", function(e){
+    busy(e.target, async function(){
+      const exs = [];
+      el.querySelectorAll('[data-ex]').forEach(function(node){
+        const t = node.querySelector('.sbExText').value.trim();
+        if (!t) return;
+        exs.push({
+          tags: node.querySelector('.sbExTags').value.split(/[,，\s]+/).filter(Boolean),
+          text: t,
+          enabled: !!node.querySelector('.sbExOn').checked
+        });
+      });
+      const num = function(id, dflt){
+        const v = parseInt(val(id), 10);
+        return isNaN(v) ? dflt : v;
+      };
+      await post("/style_bank", {
+        style_bank_model_keywords: val("sbModels"),
+        card: val("sbCard"),
+        lexicon: val("sbLex"),
+        exemplars: exs,
+        style_bank_enabled: !!document.getElementById("sbEnabled").checked,
+        style_bank_exemplars: num("sbN", 2),
+        style_bank_max_chars: num("sbCap", 900)
+      });
+      toast("风格库已保存（样例 " + exs.length + " 条）");
+      LOADERS["style-bank"](el);
+    });
+  });
+};
+
 const RAW_EP = ["/stats", "/personas", "/sessions", "/attention",
                 "/interactions", "/proactive", "/groups", "/doctor"];
 LOADERS.raw = async function(el){

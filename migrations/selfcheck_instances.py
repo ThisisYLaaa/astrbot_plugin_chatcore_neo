@@ -4,17 +4,14 @@ import json
 import sys
 from pathlib import Path
 
-PLUGIN = Path(__file__).resolve().parent.parent
-# 本插件数据根：<data>/plugin_data/chatcore_neo（<data> = 插件的祖父目录）
-PDATA = Path(os.environ.get("CHATCORE_PDATA")
-             or PLUGIN.parent.parent / "plugin_data" / "chatcore_neo")
+PLUGIN = Path(r"I:\Program Files\AstrBot\Astrbot_Env\.new_env\data\plugins\astrbot_plugin_chatcore_neo")
+PDATA = Path(r"I:\Program Files\AstrBot\Astrbot_Env\.new_env\data\plugin_data\chatcore_neo")
 sys.path.insert(0, str(PLUGIN.parent))
 sys.path.insert(0, str(PLUGIN))
 
 from core.paths import INSTANCES_DIR  # noqa: E402
 from core.instances import InstanceStore  # noqa: E402
 from core.persona_pool import PersonaPool  # noqa: E402
-import os
 
 
 class Doc:

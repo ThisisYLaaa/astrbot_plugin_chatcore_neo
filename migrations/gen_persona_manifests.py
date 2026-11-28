@@ -26,18 +26,16 @@ import shutil
 import sys
 from pathlib import Path
 
-PLUGIN = Path(__file__).resolve().parent.parent
+PLUGIN = Path(r"I:\Program Files\AstrBot\Astrbot_Env\.new_env\data\plugins\astrbot_plugin_chatcore_neo")
 sys.path.insert(0, str(PLUGIN))
 
 from core.persona.model import LoreData, PersonaDoc  # noqa: E402
 from core.persona.outline import read_skill_file, split_frontmatter  # noqa: E402
 from core.paths import PERSONAS_DIR  # noqa: E402
-import os
 
 # 旧环境技能树（只读）。可用 --old-skills 覆盖。
 # 2026-09 起旧环境目录已更名为 `obslete-.astrbot`（`.astrbot` 不再存在）。
-OLD_SKILLS = Path(os.environ.get("CHATCORE_OLD_SKILLS")
-                 or "_请设置环境变量_CHATCORE_OLD_SKILLS_")
+OLD_SKILLS = Path(r"I:\Program Files\AstrBot\Astrbot_Env\obslete-.astrbot\data\skills")
 NEW_ROOT = PERSONAS_DIR.parent
 REPORT = Path(__file__).resolve().parent / "migration_report.json"
 
@@ -92,8 +90,7 @@ def world_dirs() -> set[str]:
     wd = OLD_SKILLS / "_worlds"
     return {d.name for d in wd.iterdir() if d.is_dir()} if wd.exists() else set()
 
-PREFERRED_QIDS = [q for q in os.environ.get("CHATCORE_PREFERRED_QIDS", "").split(",")
-                  if q.strip()]
+PREFERRED_QIDS = ["179778575"]
 
 
 def sha256_file(p: Path) -> str:

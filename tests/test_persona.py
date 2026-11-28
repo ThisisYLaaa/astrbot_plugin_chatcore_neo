@@ -20,9 +20,8 @@ from core.persona import (PersonaService, all_specs, build_stable_segment,  # no
 from core.persona.model import PersonaDoc, iter_persona_dirs  # noqa: E402
 
 from run_tests import Skip  # noqa: E402
-import _env  # noqa: E402
 
-OLD_SKILLS = _env.legacy_skills()
+OLD_SKILLS = Path(r"I:\Program Files\AstrBot\Astrbot_Env\.astrbot\data\skills")
 
 # 实测：同一节的两种括号写法（手工抄写漂移的实证）
 DRIFT_A = "行为倾向（基于性格自然表现，不是死命令）"

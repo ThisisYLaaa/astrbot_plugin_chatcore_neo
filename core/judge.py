@@ -121,6 +121,25 @@ def resolve_subagent_provider(context: Any, provider_id: str,
     return resolve_subagent_provider(context, "", umo)
 
 
+def list_chat_provider_ids(context: Any) -> list[str]:
+    """列出可当**子代理**用的 chat provider id（WebUI 下拉框的数据源）。
+
+    只收有 `text_chat` 的：embedding / rerank / TTS 混进"选模型"的下拉里
+    最容易选错（选了也跑不起来），所以按能力筛，不按类型名猜。
+    """
+    out: list[str] = []
+    try:
+        for prov in context.get_all_providers() or []:
+            cfg = getattr(prov, "provider_config", {}) or {}
+            pid = str(cfg.get("id", "") or "")
+            if not pid or not hasattr(prov, "text_chat"):
+                continue
+            out.append(pid)
+    except Exception:
+        return []
+    return sorted(set(out))
+
+
 async def _ask(context: Any, provider_id: str, umo: str, system: str,
                user: str, timeout: float) -> str:
     prov = resolve_subagent_provider(context, provider_id, umo)

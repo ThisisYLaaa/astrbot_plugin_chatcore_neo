@@ -37,6 +37,7 @@ from typing import Any
 from ..db import (connection, open_ready, pack_vec, to_f32, transaction,
                   unpack_vec)
 from ..paths import MEMORY_DIR
+from .hygiene import scrub_refusal_claims
 
 # `math.sumprod`（3.12+）在 C 层做点积，比手写 Python 循环快数倍；
 # 拿不到就退回循环，行为完全一致。
@@ -357,9 +358,21 @@ class MemoryStore:
             importance: float = 0.5, tags: list[str] | None = None,
             metadata: dict[str, Any] | None = None,
             dedup_threshold: float = 0.95,
-            atom_id: str = "") -> MemoryAtom:
+            atom_id: str = "") -> MemoryAtom | None:
+        """写入一条记忆；文本里的**拒答声明**在这里被最后一道拦下。
+
+        为什么写入时还要拦（上游 `consolidate()` 已经洗过窗口文本）：记忆
+        还有别的入口（手动 `remember`、迁移脚本、以后的工具），入口越多越
+        不能只靠一处。文本被洗空则**不写**（返回 None），由调用方记日志 ——
+        写一条空壳比漏一条更麻烦。
+
+        返回 None 的情况只有"整条都是拒答声明"，正常文本不受影响。
+        """
         atoms = self.load(umo)
-        text = (text or "").strip()
+        text, _scrubbed = scrub_refusal_claims(text or "")
+        text = text.strip()
+        if not text:
+            return None
         # 近重复直接丢弃（同义反复不该占两条记忆）
         if atoms and len(vec or ()):
             for a in atoms[-50:]:

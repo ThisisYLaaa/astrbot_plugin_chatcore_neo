@@ -168,12 +168,20 @@ class MemberState:
             {"role": "user", "user_id": uid, "content": content,
              "time": int(time.time())})
 
-    def append_assistant(self, thought: str, content: str = "") -> None:
+    def append_assistant(self, thought: str, content: str = "") -> bool:
         """`content` = 回复原文（截断留档）。
 
         此前只存 40 字 thought，判定器（`_recent_msgs`）看不到 bot 实际
         说过什么，剧情连贯性也无从回溯。原文截 800 字防止日志膨胀。
+
+        **安全拒答不入账**（返回 False）：拒答原文会被 `inject` 当成
+        「近期内心活动」再注入下一轮，等于把"我上次拒绝了"这条前例
+        亲手喂回模型（2026-11-20 grok-4.7 实测的自我加固回路的一端）。
+        拒答本来就不该留档 —— 它不是角色的记忆。
         """
+        from ..output import is_safety_refusal
+        if is_safety_refusal(content) or is_safety_refusal(thought):
+            return False
         entry: dict[str, Any] = {"role": "assistant",
                                  "time": int(time.time()),
                                  "lili_thought": thought}
@@ -181,6 +189,34 @@ class MemberState:
         if text:
             entry["content"] = text[:800]
         self.conversation_log.append(entry)
+        return True
+
+    def scrub_refusals(self) -> int:
+        """把日志里已经沉积的"安全拒答"条目清掉，返回清掉的条数。
+
+        旧版本会把拒答原样写进日志（`content` 与 `lili_thought` 都带着），
+        而 `scrub` 只在 `StateStore.load()` 时跑一次 —— 醒来即干净，
+        下一次落盘就把磁盘上的旧账一起抹掉。幂等。
+        """
+        from ..output import is_safety_refusal
+        if not self.conversation_log:
+            return 0
+        kept = []
+        dropped = 0
+        for e in self.conversation_log:
+            if not isinstance(e, dict):
+                kept.append(e)
+                continue
+            text = " ".join(str(e.get(k) or "")
+                            for k in ("content", "lili_thought",
+                                      "state_snapshot"))
+            if is_safety_refusal(text):
+                dropped += 1
+                continue
+            kept.append(e)
+        if dropped:
+            self.conversation_log = kept
+        return dropped
 
     def groom(self, max_count: int, timeout_secs: int) -> None:
         """按旧实现裁剪对话日志：保留最近 N 条 + 超时窗口内的全部。"""

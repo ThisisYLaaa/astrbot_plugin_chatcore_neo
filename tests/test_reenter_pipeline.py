@@ -21,8 +21,7 @@ from pathlib import Path
 
 PLUGIN = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PLUGIN))
-import _env  # noqa: E402
-_APP = _env.app()
+_APP = Path(r"I:\Program Files\AstrBot\backend\app")
 if _APP.is_dir():
     sys.path.insert(0, str(_APP))
 
@@ -149,11 +148,11 @@ def test_build_message_sender_override():
     tpl = cp.EventTemplate(
         platform="Banyan", self_id="111",
         sender={"user_id": "999", "nickname": "模板旧人"},
-        group_id="100000007", session_id="100000007",
+        group_id="1043806049", session_id="1043806049",
         message_type="GroupMessage")
     abm = pr.build_message(
-        tpl, "hi", sender={"user_id": "100000001", "nickname": "江一楠"})
-    assert str(abm.sender.user_id) == "100000001"
+        tpl, "hi", sender={"user_id": "179778575", "nickname": "江一楠"})
+    assert str(abm.sender.user_id) == "179778575"
     assert abm.sender.nickname == "江一楠"
     # 不传 sender 就沿用骨架（主动消息的老行为）
     assert str(pr.build_message(tpl, "hi").sender.user_id) == "999"
@@ -198,9 +197,9 @@ def test_synthesize_event_carries_sender_and_source():
     ad = _Adapter()
     ev = pr.synthesize_event(
         tpl, "（对方戳了你一下）", _SynthCtx(ad), umo="Banyan:GroupMessage:1",
-        sender={"user_id": "100000001", "nickname": "江一楠"}, source="poke")
+        sender={"user_id": "179778575", "nickname": "江一楠"}, source="poke")
     assert ev is not None
-    assert str(ad.abm.sender.user_id) == "100000001"
+    assert str(ad.abm.sender.user_id) == "179778575"
     assert ad.abm.sender.nickname == "江一楠"
     assert cp.is_simulated(ev) is True
     assert cp.simulated_source(ev) == "poke"
@@ -233,7 +232,7 @@ def test_poke_sender_uses_poker_not_template():
 
     class _Names:
         def get(self, uid):
-            return {"100000001": "江一楠"}.get(uid)
+            return {"179778575": "江一楠"}.get(uid)
 
     class _P:
         _user_names = _Names()
@@ -250,9 +249,9 @@ def test_poke_sender_uses_poker_not_template():
         def get_sender_name(self):
             return self._name
 
-    assert fn(_E("100000001", "100000001")) == {
-        "user_id": "100000001", "nickname": "江一楠"}      # 平台把 QQ 当昵称
-    assert fn(_E("100000001", ""))["nickname"] == "江一楠"  # 事件不带昵称
+    assert fn(_E("179778575", "179778575")) == {
+        "user_id": "179778575", "nickname": "江一楠"}      # 平台把 QQ 当昵称
+    assert fn(_E("179778575", ""))["nickname"] == "江一楠"  # 事件不带昵称
     assert fn(_E("", "")) is None                          # 没 uid → 回退模板
 
 

@@ -37,6 +37,7 @@ from ..db import to_f32
 from ..graph import GraphExtractor, GraphRetriever, GraphStore, extract_into
 from ..paths import MEMORY_DIR, inst_memory_dir
 from .embedder import Embedder
+from .hygiene import scrub_refusal_claims
 from .retrieval import DualRouteRetriever, RouteHit, asks_about_past
 from .store import MemoryStore, cosine
 from .summarizer import MemorySummarizer
@@ -182,14 +183,25 @@ class MemoryService:
         """把一轮对话记进待固化缓冲，返回缓冲轮数。
 
         **不落向量、不建图** —— 固化时才做，避免为闲聊里的每句话付费。
+
+        **拒答轮整轮不入缓冲**：固化器只要看到「用户要 X ＋ 我拒绝了」，
+        就会把它写成一条"我立的规矩"的记忆（2026-11-20 实测：正是这条
+        链路产生了 atom `e3f51a35…`，之后每轮召回都在加固它）。
+        连 user 那句一起丢 —— 只丢回复会留下"用户要过、我没接话"，
+        同样会被总结成边界。
         """
         if not self.enabled:
-            return 0
+            return len(self._pending.get(key, []) or [])
+        _reply, _dropped = scrub_refusal_claims(reply or "")
+        if _dropped or _reply.strip() in ("", "（没接话）"):
+            self.stats_counters["refusal_turn_skipped"] = int(
+                self.stats_counters.get("refusal_turn_skipped", 0)) + 1
+            return len(self._pending.get(key, []) or [])
         buf = self._pending.setdefault(key, [])
         buf.append({
             "ts": time.time(),
             "user": (user_msg or "").strip()[:800],
-            "reply": (reply or "").strip()[:800],
+            "reply": _reply.strip()[:800],
             "uid": str(uid or ""),
             "user_name": str(user_name or ""),
             "persona": str(persona or ""),
@@ -270,7 +282,12 @@ class MemoryService:
             return None
 
         try:
-            text = self._window_text(turns)
+            # 固化前先洗窗口文本：总结器**看不到**拒答，就不会把它写成
+            # "我立的规矩"（2026-11-20：正是这条链路把"幼态色图不接"
+            # 写成了 importance 0.85 的记忆，之后每轮召回都在加固它）。
+            text = scrub_refusal_claims(self._window_text(turns))[0]
+            if not text.strip():
+                return None
             kw = {}
             if persona_desc:
                 kw["persona"] = persona_desc
@@ -280,8 +297,16 @@ class MemoryService:
                 self.stats_counters["degraded"] += 1
 
             summary = str(result.get("summary") or text[:300])
+            summary, _sd = scrub_refusal_claims(summary)
             # 文档正文：summary + 关键事实（比裸 summary 更好召回）
-            facts = result.get("key_facts") or []
+            facts = []
+            for f in (result.get("key_facts") or []):
+                _f, _d = scrub_refusal_claims(str(f))
+                if _f.strip():
+                    facts.append(_f.strip())
+            if _sd or len(facts) < len(result.get("key_facts") or []):
+                self.stats_counters["refusal_scrubbed"] = int(
+                    self.stats_counters.get("refusal_scrubbed", 0)) + 1
             doc_text = summary
             if facts:
                 doc_text += "\n" + "\n".join(f"- {f}" for f in facts)
@@ -316,9 +341,21 @@ class MemoryService:
             if vec:
                 self._maybe_reembed(len(vec))
             # metadata 直接带进 add()：写入是即时的，事后补字段还得再回写一次
+            if not doc_text.strip():
+                # 整窗都是拒答声明 → 没有值得留下的东西。缓冲必须清掉，
+                # 否则下一轮还会拿同一段文字去固化（白烧一次总结请求）。
+                self._pending.pop(key, None)
+                self._pending_dirty = True
+                self._save_pending()
+                return None
             atom = self.store.add(key, doc_text, vec, persona=persona_id,
                                   uid="", kind=kind,
                                   importance=meta["importance"], metadata=meta)
+            if atom is None:
+                self._pending.pop(key, None)
+                self._pending_dirty = True
+                self._save_pending()
+                return None
 
             memory_id = atom.id and abs(hash(atom.id)) % (10 ** 9) or 0
             meta["source_memory_id"] = memory_id
@@ -375,6 +412,10 @@ class MemoryService:
         text = (text or "").strip()
         if not text:
             return {"ok": False, "error": "empty"}
+        # 手动记忆同样过拒答闸：embedding 与正文必须是同一份文本
+        text = scrub_refusal_claims(text)[0].strip()
+        if not text:
+            return {"ok": False, "error": "refusal_only"}
         if not self.enabled:
             return {"ok": False, "error": "memory_disabled"}
         if not self.available:
@@ -404,6 +445,9 @@ class MemoryService:
         atom = self.store.add(key, text, vec, persona=persona_id, uid=uid,
                               kind=kind, importance=float(importance),
                               metadata=meta)
+        if atom is None:
+            # 整条都是拒答声明 → 不写（见 MemoryStore.add 的文档）
+            return {"ok": False, "error": "refusal_only"}
         deduped = len(self.store.load(key)) == before
 
         memory_id = abs(hash(atom.id)) % (10 ** 9)
@@ -691,6 +735,16 @@ class MemoryService:
         out = []
         for h in fused:
             t = (h.content or "").strip()
+            if not t:
+                continue
+            # 回溯性止血：存量记忆里的拒答声明在**注入前**再削一道。
+            # 数据显示这条通道比历史更顽固（记忆是"我认定自己是什么人"），
+            # 而存量 atom 不清也靠这一道立刻止血。
+            t, _dropped = scrub_refusal_claims(t)
+            if _dropped:
+                self.stats_counters["refusal_scrubbed"] = int(
+                    self.stats_counters.get("refusal_scrubbed", 0)) + 1
+            t = t.strip()
             if not t:
                 continue
             t = t[:cap] if cap > 0 else t

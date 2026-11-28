@@ -250,7 +250,7 @@ def test_conversation_context_toggle():
 
 def test_identity_block_distinguishes_tiers():
     t1 = build_identity_block(display_name="香奈美", tier="intimate",
-                              tier_label="引航者", uid="100000001",
+                              tier_label="引航者", uid="179778575",
                               user_name="小主人")
     assert "引航者" in t1 and "最高亲近度" in t1
     assert "特权用户（等级 1）" in t1, "群聊身份块要显式标出特权等级"
@@ -383,7 +383,7 @@ def test_tts_synthesize_fails_open_without_provider():
 class _FakePlugin:
     def __init__(self, root: Path):
         self.state = StateStore(root)
-        self.privilege = Privilege(uid="100000001")
+        self.privilege = Privilege(uid="179778575")
         self.personas = _FakePersonas()
 
     def _cfg(self, key, default=None):

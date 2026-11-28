@@ -14,8 +14,7 @@ import importlib  # noqa: E402
 PLUGIN = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PLUGIN))
 sys.path.insert(0, str(PLUGIN.parent))
-import _env  # noqa: E402
-_APP = _env.app()
+_APP = Path(r"I:\Program Files\AstrBot\backend\app")
 if _APP.is_dir():
     sys.path.insert(0, str(_APP))
 plugin_main = importlib.import_module(f"{PLUGIN.name}.main")
@@ -62,24 +61,24 @@ class _Ev:
         return self.text
 
 
-def _ev_group(uid="100000001", name="翼龙", text="在吗"):
-    return _Ev("Banyan:GroupMessage:200000002", uid, name, text)
+def _ev_group(uid="179778575", name="翼龙", text="在吗"):
+    return _Ev("Banyan:GroupMessage:160041050", uid, name, text)
 
 
 def test_group_messages_recorded_with_speaker():
     p = _live_plugin()
     p._record_live(_ev_group(text="我喜欢往中间拉"))
     p._record_live(_ev_group(uid="999", name="扶摇风息", text="我草你呢"))
-    buf = p._live["Banyan:GroupMessage:200000002"]
+    buf = p._live["Banyan:GroupMessage:160041050"]
     assert len(buf) == 2
-    assert buf[0] == {"u": "100000001", "n": "翼龙", "t": "我喜欢往中间拉",
+    assert buf[0] == {"u": "179778575", "n": "翼龙", "t": "我喜欢往中间拉",
                       "ts": buf[0]["ts"]}
     assert buf[1]["u"] == "999" and buf[1]["n"] == "扶摇风息"
 
 
 def test_private_messages_not_recorded():
     p = _live_plugin()
-    p._record_live(_Ev("Banyan:FriendMessage:100000001", "100000001",
+    p._record_live(_Ev("Banyan:FriendMessage:179778575", "179778575",
                        "翼龙", "私聊内容", private=True))
     assert p._live == {}
 
@@ -88,8 +87,8 @@ def test_live_text_includes_speaker_labels():
     p = _live_plugin()
     p._record_live(_ev_group(text="我喜欢往中间拉"))
     p._record_live(_ev_group(uid="999", name="扶摇风息", text="扶摇风息那是跟你在讲道理呢"))
-    txt = p._live_text("Banyan:GroupMessage:200000002")
-    assert "翼龙（100000001）：我喜欢往中间拉" in txt
+    txt = p._live_text("Banyan:GroupMessage:160041050")
+    assert "翼龙（179778575）：我喜欢往中间拉" in txt
     assert "扶摇风息（999）：扶摇风息那是跟你在讲道理呢" in txt
 
 
@@ -97,13 +96,13 @@ def test_live_text_has_date_weekday_time_prefix():
     """行前缀带「日期 星期 时分」——补回历史里被清理掉的时间线索。"""
     p = _live_plugin()
     p._record_live(_ev_group(text="在吗"))
-    ts = p._live["Banyan:GroupMessage:200000002"][0]["ts"]
+    ts = p._live["Banyan:GroupMessage:160041050"][0]["ts"]
     lt = time.localtime(ts)
     expect = (f"[{lt.tm_mon:02d}-{lt.tm_mday:02d} "
               f"周{'一二三四五六日'[lt.tm_wday]} "
               f"{lt.tm_hour:02d}:{lt.tm_min:02d}]")
-    txt = p._live_text("Banyan:GroupMessage:200000002")
-    assert txt.startswith(expect + " 翼龙（100000001）：在吗")
+    txt = p._live_text("Banyan:GroupMessage:160041050")
+    assert txt.startswith(expect + " 翼龙（179778575）：在吗")
 
 
 def test_live_text_excludes_current_message():
@@ -113,7 +112,7 @@ def test_live_text_excludes_current_message():
     others = _ev_group(uid="999", name="扶摇风息", text="你在讲道理呢")
     p._record_live(others)
     p._record_live(cur)
-    txt = p._live_text("Banyan:GroupMessage:200000002",
+    txt = p._live_text("Banyan:GroupMessage:160041050",
                        exclude_uid=cur.uid, exclude_text=cur.text)
     assert "：123" not in txt
     assert "扶摇风息（999）" in txt
@@ -143,10 +142,10 @@ def test_assembler_injects_live_block():
         from run_tests import Skip
         raise Skip("无人格数据")
     inp = AssemblyInput(doc=docs[0],
-                        live_speakers="翼龙（100000001）：在吗\n扶摇风息（999）：你干嘛")
+                        live_speakers="翼龙（179778575）：在吗\n扶摇风息（999）：你干嘛")
     result = PromptAssembler().build(inp)
     assert H_LIVE in result.dynamic_text
-    assert "翼龙（100000001）：在吗" in result.dynamic_text
+    assert "翼龙（179778575）：在吗" in result.dynamic_text
     # 空流水不产生任何块
     empty = PromptAssembler().build(AssemblyInput(doc=docs[0]))
     assert H_LIVE not in empty.dynamic_text

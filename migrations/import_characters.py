@@ -39,14 +39,13 @@ PLUGIN = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PLUGIN))
 from core.characters import CharacterStore  # noqa: E402
 from core.paths import CHARACTERS_JSON, LEGACY_DATA_DIR  # noqa: E402
-import os
 
 REPORT = Path(__file__).resolve().parent / "characters_import_report.json"
 
 # 旧环境数据根的候选（目录被重命名过：.astrbot → obslete-.astrbot）
 _OLD_CANDIDATES = (
     LEGACY_DATA_DIR,
-    Path(os.environ.get("CHATCORE_OLD_DATA") or "_请设置环境变量_CHATCORE_OLD_DATA_"),
+    Path(r"I:\Program Files\AstrBot\Astrbot_Env\obslete-.astrbot\data"),
 )
 _PLUGIN_SUBPATH = Path("plugin_data") / "astrbot_plugin_strinova_news" / "roles.json"
 

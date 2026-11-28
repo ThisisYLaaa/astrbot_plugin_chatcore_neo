@@ -61,6 +61,9 @@ STATE_DIR: Path = ROOT / "state"            # 状态数据（umo 键，跨实例
 MEMORY_DIR: Path = ROOT / "memory"          # 旧版单库（迁移后仅作备份，不再写入）
 PROACTIVE_DIR: Path = ROOT / "proactive"    # 旧版单目录（同上）
 
+# 风格库（写作口径 / 用词表 / 样例）：人维护的数据文件，代码只读写、不生成
+STYLE_BANK: Path = ROOT / "style_bank.json"
+
 # ---- 实例化：每个平台适配器一份配置 / 记忆 / 人格授权 ----
 INSTANCES_DIR: Path = ROOT / "instances"
 

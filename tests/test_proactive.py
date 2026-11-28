@@ -408,7 +408,7 @@ def test_unknown_session_is_not_candidate_nor_emitted():
     测试脚本打进来的假会话语法上是合法 UMO，账本只增不减，于是永远留着。
     """
     dead = "webchat:FriendMessage:webchat!astrbot!newapi-balance-e2e-1"
-    live = "Banyan:FriendMessage:100000001"
+    live = "Banyan:FriendMessage:179778575"
     s = _sched(idle_threshold_min=1, jitter=0.0)
     now = time.time()
     for u in (dead, live):

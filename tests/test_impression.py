@@ -184,11 +184,11 @@ def test_empty_summary_does_not_overwrite():
 def test_old_lilistate_impression_format_is_readable():
     """迁移过来的旧印象文件必须能直接读（字段形状未变）。"""
     s, store = _mk(threshold=1)
-    store.save_impression("100000001", {
+    store.save_impression("179778575", {
         "sfw": "", "nsfw": "", "sfw_custom": "主人，喜欢被叫哥哥",
         "nsfw_custom": "", "updated": 0, "msg_count": 1,
     })
-    got = store.impression_text("100000001")
+    got = store.impression_text("179778575")
     assert got == "主人，喜欢被叫哥哥", got
 
 

@@ -42,6 +42,7 @@ class StateStore:
         self._lock = threading.RLock()
         self._cache: dict[str, MemberState] = {}
         self.session_persona = JsonMap(self.root / "_session_persona.json")
+        self.session_convs = JsonMap(self.root / "_session_convs.json")
         self.session_initialized = JsonSet(self.root / "_session_initialized.json")
         self.inject_overrides = JsonMap(self.root / "_inject_overrides.json")
 
@@ -93,6 +94,14 @@ class StateStore:
                                    else default_affection),
                 default_lewdness=self.default_lewdness,
                 default_depravity=self.default_depravity)
+            # 历史卫生：把日志里沉积的"安全拒答"条目清掉（旧版本会把它们
+            # 原样写进 lili_thought，再由 inject 当「近期内心活动」注入 ——
+            # 等于每轮都把"我上次拒绝了"喂回模型）。只在首次 load 时跑，
+            # 之后走缓存；下一次 save 顺手把磁盘上的旧账抹平。
+            try:
+                st.scrub_refusals()
+            except Exception:
+                pass
             st.inject = str(self.inject_overrides.get(
                 self.inject_key(umo, persona, uid), "") or "")
             self._cache[key] = st
@@ -200,10 +209,10 @@ class Privilege:
     """
 
     def __init__(self, uid_of: Any = None, uid: str = "") -> None:
-        # 旧写法 `Privilege(["100000001"])` 在新语义下会**静默失效**：列表不可
+        # 旧写法 `Privilege(["179778575"])` 在新语义下会**静默失效**：列表不可
         # 调用 → `_uid_of=None` → 谁也拿不到特权。实测把一个测试模块的相关断言
         # 整片变成空转（测试全绿但什么都没验）。这里直接报错，让写错的地方
-        # 当场暴露；`Privilege("100000001")` 这种位置传固定 uid 仍兼容。
+        # 当场暴露；`Privilege("179778575")` 这种位置传固定 uid 仍兼容。
         if uid_of is not None and not callable(uid_of):
             if isinstance(uid_of, str):
                 uid = uid or uid_of

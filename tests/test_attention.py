@@ -158,7 +158,7 @@ def test_parse_list_cfg_variants():
     assert parse_list_cfg([]) == []
     assert parse_list_cfg("a, b，c") == ["a", "b", "c"]
     assert parse_list_cfg(["x", " y "]) == ["x", "y"]
-    assert parse_list_cfg(100000001) == ["100000001"], "纯数字配置不能被丢掉"
+    assert parse_list_cfg(179778575) == ["179778575"], "纯数字配置不能被丢掉"
 
 
 def test_build_judge_prompt_contains_context():
@@ -212,9 +212,9 @@ def test_judge_skips_exempt_users():
         def is_private_chat(self):
             return False
 
-    j = _judge({"no_reply_judge_exempt_users": ["100000001"]})
+    j = _judge({"no_reply_judge_exempt_users": ["179778575"]})
     ok, why = asyncio.run(j.should_skip(
-        Ev(), "Banyan:GroupMessage:1", "100000001", "随便说点什么"))
+        Ev(), "Banyan:GroupMessage:1", "179778575", "随便说点什么"))
     assert not ok and why == "exempt"
 
 

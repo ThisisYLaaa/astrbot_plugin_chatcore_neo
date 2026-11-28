@@ -14,8 +14,7 @@ PLUGIN = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PLUGIN))
 sys.path.insert(0, str(PLUGIN / "tests"))
 sys.path.insert(0, str(PLUGIN.parent))
-import _env  # noqa: E402
-sys.path.insert(0, str(_env.app()))
+sys.path.insert(0, r"I:\Program Files\AstrBot\backend\app")
 
 import importlib  # noqa: E402
 
@@ -157,7 +156,10 @@ def test_synthesize_event_uses_umo_for_adapter():
 def test_reset_uses_empty_uid_in_private():
     """私聊状态存在 `{umo}/{persona}.json`，/reset 用 sender_id 会写错文件。"""
     src = (PLUGIN / "main.py").read_text(encoding="utf-8")
-    i = src.find("async def on_after_message")
+    # 锚点必须带 `(self`：`on_after_message` 这名字被新钩子
+    # `on_after_message_prune_reasoning` 共享了前缀，裸 find 会命中错的那个。
+    i = src.find("async def on_after_message(self")
+    assert i > 0, "找不到 on_after_message"
     seg = src[i:i + 2000]
     assert 'uid = "" if is_private' in seg or 'if is_private else self._sender_id' in seg, \
         "/reset 必须按私聊/群聊区分 uid（私聊用空串）"
@@ -201,7 +203,7 @@ def test_reset_clears_session_runtime_caches():
     来源就是注入为「群里最近发言」的 `_live` 流水。
     """
     p = _neo()
-    umo = "Banyan:GroupMessage:200000001"
+    umo = "Banyan:GroupMessage:132292540"
     key = p.groups.group_of(umo)
     p.memory.drop_pending(key)          # 先清干净，避免受既有数据干扰
 

@@ -11,8 +11,6 @@ PLUGIN = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PLUGIN))
 sys.path.insert(0, str(PLUGIN / "tests"))
 
-import _env  # noqa: E402
-
 from core.attention import AttentionManager  # noqa: E402
 from core.memory.retrieval import DualRouteRetriever, RouteHit  # noqa: E402
 from core.proactive import (ProactiveScheduler, ProactiveState,  # noqa: E402
@@ -194,7 +192,8 @@ def test_group_card_logs_after_success():
 
 
 def test_dead_session_file_removed():
-    f = _env.plugin_root() / "state" / "_session_second_persona.json"
+    f = Path(r"I:\Program Files\AstrBot\Astrbot_Env\.new_env\data"
+             r"\plugin_data\chatcore_neo\state\_session_second_persona.json")
     assert not f.exists(), "多人格同台的死占位文件已删除"
 
 

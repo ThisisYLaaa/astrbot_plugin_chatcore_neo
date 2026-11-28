@@ -28,10 +28,8 @@ from pathlib import Path
 PLUGIN = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PLUGIN))
 from core.paths import SKILLS_DIR  # noqa: E402
-import os
 
-OLD_SKILLS = Path(os.environ.get("CHATCORE_OLD_SKILLS")
-                 or "_请设置环境变量_CHATCORE_OLD_SKILLS_")
+OLD_SKILLS = Path(r"I:\Program Files\AstrBot\Astrbot_Env\.astrbot\data\skills")
 REPORT = Path(__file__).resolve().parent / "skills_tree_report.json"
 
 COPY_DIRS = ("_pfm_framework", "_pfm_template", "_worlds")

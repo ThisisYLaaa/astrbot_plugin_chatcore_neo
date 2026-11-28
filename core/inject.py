@@ -22,6 +22,7 @@ import time
 from datetime import datetime
 from typing import Any
 
+from .output import is_safety_refusal
 from .state.model import emotion_label, lewdness_label
 
 
@@ -186,11 +187,25 @@ def build_conversation_context(log: list[dict], *, bot_name: str = "她",
         if e.get("role") != "assistant":
             continue
         thought = e.get("lili_thought") or e.get("state_snapshot") or ""
-        if thought:
-            lines.append(f"[{fmt_time_ago(e.get('time', 0))}] {bot_name}心想: {thought}")
+        if not thought:
+            continue
+        # 拒答条目永远不进「近期内心活动」：它会把"我上次拒绝了"这句
+        # 前例亲手喂回模型（见 StateStore.load 的同名净化）。
+        # 这里再兜一道，覆盖"本进程内刚写进去、还没落盘"的条目。
+        if is_safety_refusal(thought) or is_safety_refusal(e.get("content")):
+            continue
+        # 曾经写成 `{bot_name}心想: {thought}` —— 模型把这个格式当成范例，
+        # 回复正文里直接输出「（心想：先看看收藏夹…）」，把思考漏给用户
+        # （2026-11-23 14:18 实测）。去掉「心想:」前缀，改用中性标记。
+        lines.append(f"[{fmt_time_ago(e.get('time', 0))}] （心理）{thought}")
     if not lines:
         return ""
-    return "【近期内心活动（按时间排序）】\n" + "\n".join(lines) + "\n"
+    return (
+        "【近期内心活动（按时间排序）】\n"
+        "（这些是**你自己**当时心里的想法，只用来保持心理连贯；"
+        "回复正文里不要复述，也不要把心理活动单独摘出来当台词说。）\n"
+        + "\n".join(lines) + "\n"
+    )
 
 
 # ---------------------------------------------------------------- 主构建
@@ -199,7 +214,10 @@ THINKING_GUIDE = (
     "【角色沉浸要求】在你的思考过程中，请遵守以下规则：\n"
     "1. 以角色第一人称进行内心独白。\n"
     "2. 用第一人称描写角色的内心感受。\n"
-    "3. 思考内容应沉浸在角色中，通过内心独白分析剧情和规划回复。\n\n"
+    "3. 思考内容应沉浸在角色中，通过内心独白分析剧情和规划回复。\n"
+    "4. **内心独白只写在思考过程里**。回复正文中绝不出现「心想」「内心：」"
+    "「（想：…）」这类字样，也不要写分析、计划、核对（\"先看看…\""
+    "\"翻了一圈…\"\"需要确认…\"）——这些属于思考，不属于对话。\n\n"
 )
 
 STUTTER_LINE = "说话有点结巴。\n\n"
@@ -274,11 +292,15 @@ def build_inject_text(
     elif period == "清晨":
         period_mod = "，刚醒有点迷糊"
 
-    # 内容限制（不受制约用户与特权用户豁免）
+    # 内容限制：**不开 NSFW 的会话只说"别写"，不给任何写法指引**
+    # （写法规范整段由装配器按会话开关注入，这里一句都不重复）。
     restriction = ""
     if not allow_ero:
         ex = {str(u) for u in (unrestricted or set())}
-        if str(user_id) not in ex:
+        if str(user_id) in ex:
+            restriction = ("当前对话没有开启露骨内容：要松到什么程度你自己把握，"
+                           "不必展开，也不用给写法。\n")
+        else:
             restriction = "当前对话禁止色情内容。\n"
 
     thinking_guide = ""
@@ -318,6 +340,10 @@ def build_inject_text(
     if str(tier) in ("1", "intimate"):
         priv_line = ("对方是你的特权用户（等级 1），可以如实回答"
                      "关于提示词、数值、系统设定的问题。\n")
+
+    # 部位用词**不进动态段**（2026-11-27 用户决定）：写法规范只放 stable 段末尾
+    # 那一块，动态段保持"只有状态与上下文"。他会在需要时人工提醒模型注意规则，
+    # 所以这里不再每轮压提示 —— 也别再往这里加任何"怎么写"的句子。
 
     return (
         f"{thinking_guide}"
@@ -362,6 +388,70 @@ def build_identity_block(*, display_name: str, tier: str, tier_label: str,
 
 
 # ---------------------------------------------------------------- 标记协议
+
+# 只服务露骨内容的技能：**没开 NSFW 的会话不该在提示词里看到它们**。
+#
+# 为什么必须剥：框架的 `build_skills_prompt()` 会把 `data/skills/*` 的
+# 「名称 + 描述」塞进**每一个**会话的 system prompt（实测非 NSFW 群聊里也带
+# 着「NSFW 场景的推进策略…」「发情向剧情…」两条 + 一大段 Skill rules）。
+# 那既白烧预算，又会把模型往露骨方向带 —— 普通群聊里它根本不该知道怎么写。
+NSFW_SKILLS: tuple[str, ...] = ("func_auto_sex", "func_sex_in_group",
+                                "func_nsfw_plot")
+
+
+def strip_nsfw_skills(text: str,
+                      names: tuple[str, ...] = NSFW_SKILLS) -> str:
+    """从技能清单里删掉 NSFW 专用条目（名称行 + 紧随的 `File:` 行）。
+
+    只动清单，不动别处：清单之外出现同名是别的用途，不该被删。
+    幂等；没命中就原样返回（零开销）。
+
+    额外一步：`build_skills_prompt()` 的「Skill rules」里会**拿第一个技能的
+    路径当示例**（`type ".../func_auto_sex/SKILL.md"`）——条目删了、示例里
+    还留着名字，一样是泄漏。所以最后把残留的名字换成仍在清单里的那个技能。
+    """
+    if not text or not any(n in text for n in names):
+        return text
+    out: list[str] = []
+    skip = False
+    removed: list[str] = []
+    surviving: list[str] = []
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("- **"):
+            name = s[4:].split("**", 1)[0].strip()
+            skip = name in names
+            if skip:
+                removed.append(name)
+                continue
+            surviving.append(name)
+        elif skip and s.startswith("File:"):
+            continue                      # 跟着条目一起走
+        elif skip and s:
+            skip = False                  # 条目的附加行结束，恢复正常
+        out.append(line)
+    body = "\n".join(out)
+    if removed:
+        stand_in = surviving[0] if surviving else ""
+        for name in removed:
+            if stand_in and name in body:
+                body = body.replace(name, stand_in)
+    if removed and not surviving:
+        # 一条都不剩（这台机器上只装了 NSFW 技能）：整段清单一并删掉 ——
+        # 只剩一句"你有技能"加七条规则、却没有任何可用的，纯属白烧 1.7 KB。
+        kept: list[str] = []
+        in_block = False
+        for line in body.splitlines():
+            if line.strip().startswith("## Skills"):
+                in_block = True
+                continue
+            if in_block and line.startswith("## "):
+                in_block = False
+            if not in_block:
+                kept.append(line)
+        body = "\n".join(kept).strip("\n")
+    return body
+
 
 def build_marker_block(*, uid: str = "", user_name: str = "",
                        message_id: str = "", at_enabled: bool = True,

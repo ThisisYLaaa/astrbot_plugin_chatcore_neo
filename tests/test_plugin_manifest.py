@@ -14,12 +14,11 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-import _env  # noqa: E402
 
 PLUGIN = Path(__file__).resolve().parent.parent
 PLUGINS_DIR = PLUGIN.parent
 
-_APP = _env.app()
+_APP = Path(r"I:\Program Files\AstrBot\backend\app")
 if _APP.is_dir():
     sys.path.insert(0, str(_APP))
 

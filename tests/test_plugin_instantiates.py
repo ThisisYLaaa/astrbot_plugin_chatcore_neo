@@ -29,8 +29,7 @@ from pathlib import Path
 PLUGIN = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PLUGIN))
 sys.path.insert(0, str(PLUGIN.parent))
-import _env  # noqa: E402
-_APP = _env.app()
+_APP = Path(r"I:\Program Files\AstrBot\backend\app")
 if _APP.is_dir():
     sys.path.insert(0, str(_APP))
 
@@ -44,7 +43,8 @@ except Exception as e:  # pragma: no cover
 
 Neo = plugin_main.ChatCoreNeoPlugin
 
-CFG = _env.plugin_config()
+CFG = Path(r"I:\Program Files\AstrBot\Astrbot_Env\.new_env\data\config"
+           r"\astrbot_plugin_chatcore_neo_config.json")
 
 
 class _Ctx:
@@ -171,7 +171,8 @@ def test_proactive_state_persisted_on_disk():
       * 全局那份不该再出现（否则又变回共享）；
       * 每个文件里只能有自己的实例前缀，不能混进别人的会话。
     """
-    root = _env.plugin_root()
+    root = Path(r"I:\Program Files\AstrBot\Astrbot_Env\.new_env\data"
+                r"\plugin_data\chatcore_neo")
     files = sorted((root / "instances").glob("*/proactive/state.json"))
     if not files:
         from run_tests import Skip

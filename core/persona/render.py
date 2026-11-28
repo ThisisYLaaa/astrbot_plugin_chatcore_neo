@@ -49,11 +49,26 @@ _STYLE_TABLE: dict[tuple[bool, int], tuple[str, ...]] = {
 
 # NSFW 规则表：(是否私聊, 生效发言模式) -> slice 列表。会话级 rules=["nsfw"] 时追加。
 # 群聊走「群内策略 + 无括号描写」（与旧实现 func_sex_in_group + rules_nsfw_nobracket 一致）。
+# 2026-11-23 拆分：这里注入的是**核心版**（约 450 字），只放
+# 「进入判定 + 硬守卫 + 格式硬约束」—— 拒答一旦发生不可恢复，这几条必须
+# 每轮都在上下文里。完整规则（强度档位 L1–L5、四维写法、隐语映射、边界话术、
+# 生图范围、完整禁令清单）留在 policy_*.md 里按需读。
+# 可行性依据：框架的 `_read_allowed_roots()`（tools/computer_tools/fs.py:139）
+# 把 `data/skills/` 整个放进了**所有角色**的可读白名单，所以 member 的
+# workspace 限制也读得到，模型用 `astrbot_file_read_tool` 就能取。
 _NSFW_TABLE: dict[tuple[bool, int], tuple[str, ...]] = {
-    (True, 1): ("nsfw/policy_private.md",),
-    (True, 2): ("nsfw/policy_nobracket.md",),
-    (False, 1): ("nsfw/policy_group.md", "nsfw/policy_nobracket.md"),
-    (False, 2): ("nsfw/policy_group.md", "nsfw/policy_nobracket.md"),
+    (True, 1): ("nsfw/core_private.md",),
+    (True, 2): ("nsfw/core_nobracket.md",),
+    (False, 1): ("nsfw/policy_group.md", "nsfw/core_nobracket.md"),
+    (False, 2): ("nsfw/policy_group.md", "nsfw/core_nobracket.md"),
+}
+
+# 核心版对应的「完整规则」文件，拼在 body 末尾当指针用。
+_NSFW_FULL: dict[tuple[bool, int], str] = {
+    (True, 1): "nsfw/policy_private.md",
+    (True, 2): "nsfw/policy_nobracket.md",
+    (False, 1): "nsfw/policy_nobracket.md",
+    (False, 2): "nsfw/policy_nobracket.md",
 }
 
 
@@ -66,11 +81,23 @@ def load_framework(is_private: bool = False, msg_mode: int = 1) -> str:
 
 
 def load_nsfw_body(is_private: bool, msg_mode: int) -> str:
-    """NSFW 规则文本（按场景查表，可多文件拼接；与旧实现同源）。"""
-    names = _NSFW_TABLE.get((bool(is_private), int(msg_mode)),
-                            ("nsfw/policy_nobracket.md",))
+    """NSFW 规则文本：核心版 + 「完整规则」的绝对路径指针。
+
+    核心版只保留判定/硬守卫/格式（见 `_NSFW_TABLE` 上方的说明）；其余细则
+    按需读。路径必须**运行时算**：写死在 md 里换台机器就失效。
+    """
+    key = (bool(is_private), int(msg_mode))
+    names = _NSFW_TABLE.get(key, ("nsfw/core_nobracket.md",))
     parts = [read_text_cached(FRAMEWORK_DIR / n) for n in names]
-    return "\n\n".join(p for p in parts if p)
+    body = "\n\n".join(p for p in parts if p)
+    full = _NSFW_FULL.get(key)
+    if not body or not full:
+        return body
+    return (
+        f"{body}\n\n---\n\n"
+        f"完整规则在：{FRAMEWORK_DIR / full}\n"
+        "首次写露骨内容前用文件读取工具读一次；之后沿用，不必每轮重读。"
+    )
 
 # 旧装配的分区标题（保持原样，兼容路径必须一字不差）
 SEP = "\n\n---\n\n"

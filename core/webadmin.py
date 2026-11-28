@@ -179,6 +179,8 @@ def _purge_prefix_maps(plugin: Any, inst: str) -> int:
     maps = []
     for obj in (getattr(plugin, "_session_persona", None),
                 getattr(getattr(plugin, "state", None), "session_persona", None),
+                getattr(plugin, "_session_convs", None),
+                getattr(getattr(plugin, "state", None), "session_convs", None),
                 getattr(getattr(plugin, "state", None), "inject_overrides", None),
                 getattr(plugin, "_session_params", None)):
         if obj is not None and hasattr(obj, "items") and hasattr(obj, "pop"):
@@ -472,7 +474,7 @@ def _safe_to_real(plugin: Any) -> dict:
     真实 umo 只有几个地方记着（会话人格表 / 注入覆盖表 的键）。旧实现还
     把 `st.sessions()` 的**目录名**也塞进映射（`out.setdefault(real, real)`），
     等于把 safe 名当成了它自己 —— 于是还原不出来的会话就以 `Banyan_..._
-    100000003` 这种下划线名直接出现在页面上，看起来就是「没规格化的残留」。
+    149370905` 这种下划线名直接出现在页面上，看起来就是「没规格化的残留」。
     现在只接受含 `:` 的真实 umo 作为还原源。
     """
     try:
@@ -512,7 +514,7 @@ _DIR_UMO_RE = re.compile(
     r"^([^_]+)_(" + "|".join(re.escape(t) for t in SPEC_MSG_TYPES) + r")_(.+)$")
 # 私聊形态的历史印象文件名：`实例_FriendMessage_对方QQ`。
 # 旧代码 `uid or umo` 在私聊里（uid 恒为空）把印象写成了**以 umo 命名**的文件，
-# 例如 `Banyan_FriendMessage_100000001.json`。它不是"垃圾用户"，而是
+# 例如 `Banyan_FriendMessage_179778575.json`。它不是"垃圾用户"，而是
 # **那个真人自己**的计数 —— 所以按"私聊会话 = 对方"归到他名下，
 # 既不显示成待清理的残留，也不删任何东西。
 _DIR_PRIV_RE = re.compile(r"^([^_]+)_(FriendMessage|StrangerMessage)_(.+)$")
@@ -544,7 +546,7 @@ def _resolve_umo(plugin: Any, dirname: str) -> tuple[str, bool]:
 def _is_spec_uid(uid: str) -> bool:
     """用户 id 规格化：纯数字（QQ/昵称位 id）或以冒号分隔的平台 id。
 
-    垃圾实例是 `Banyan_FriendMessage_100000001` 这种把 umo safe 化后
+    垃圾实例是 `Banyan_FriendMessage_179778575` 这种把 umo safe 化后
     当 uid 的历史文件 —— 含下划线，会被排除。
     """
     u = str(uid)
@@ -646,7 +648,7 @@ def _impression_index(plugin: Any) -> tuple[dict[str, dict], list[str]]:
       * **规格化 uid**：纯数字 QQ / `平台:类型:id`；
       * **私聊形态的 umo 名**（`实例_FriendMessage_对方QQ`）：这是旧代码把
         私聊印象写成 umo 名留下的，归到**对方 QQ** 名下 —— 那本来就是他自己的
-        数据（老插件留下的 `100000001.json` 是真印象，这两份是同一个人的）。
+        数据（老插件留下的 `179778575.json` 是真印象，这两份是同一个人的）。
 
     收不进去的（例如 `实例_GroupMessage_群号`，群号不是用户）才列成残留候选，
     交给「残留用户」清理 —— 不能因为不进索引就从页面上消失，那样用户
@@ -746,7 +748,7 @@ def build_sessions(plugin: Any, alive: set[str] | None = None) -> dict:
     for uid, nm in names.items():
         users.setdefault(uid, nm)
     # 用户同样只留规格化 id（纯数字 QQ / 冒号平台 id）；像
-    # `Banyan_FriendMessage_100000001.json` 这种把 umo 当 uid 的历史文件
+    # `Banyan_FriendMessage_179778575.json` 这种把 umo 当 uid 的历史文件
     # （含下划线）归入残留，不再出现在用户下拉。
     clean_users: list[dict] = []
     stale_users: list[dict] = []
@@ -1821,6 +1823,141 @@ def _is_private_umo(umo: str) -> bool:
         return False
 
 
+def _session_persona_info(plugin: Any, umo: str) -> dict:
+    """解析单个会话的人格设置与锁定状态（供「会话设置」页签用）。"""
+    sp_map = getattr(plugin, "_session_persona", None) or getattr(
+        getattr(plugin, "state", None), "session_persona", None)
+    override = str(sp_map.get(umo) or "") if sp_map is not None else ""
+
+    grp = getattr(plugin, "groups", None)
+    group_name = ""
+    if grp is not None:
+        try:
+            if grp.in_group(umo):
+                group_name = str(grp.group_of(umo) or "")
+        except Exception:
+            group_name = ""
+
+    inst = str(umo).split(":", 1)[0] if ":" in str(umo) else ""
+    cur_pid = ""
+    cur_name = ""
+    try:
+        doc = plugin._persona_for(umo)
+        if doc is not None:
+            cur_pid = doc.id
+            cur_name = doc.display_name
+    except Exception:
+        pass
+
+    default_pid = ""
+    try:
+        default_pid = str(plugin._cfg("persona_current", "", inst=inst) or "").strip()
+    except Exception:
+        default_pid = ""
+
+    return {
+        "umo": umo,
+        "inst": inst,
+        "override": override,
+        "effective": cur_pid,
+        "effective_name": cur_name,
+        "group": group_name,
+        "locked": bool(group_name),
+        "default": default_pid,
+    }
+
+
+def _session_persona_choices(plugin: Any) -> tuple[list[dict], dict[str, dict]]:
+    """人格字典列表 + 每个实例的可用人格描述（同记忆组页口径）。"""
+    try:
+        personas = [{"id": d.id, "name": d.display_name}
+                    for d in plugin.personas.all()]
+    except Exception:
+        personas = []
+    inst_info: dict[str, dict] = {}
+    try:
+        pool = getattr(plugin, "_persona_pool", None)
+        for m in plugin._inst_store.discover():
+            iid = m["id"]
+            grants: list[str] = []
+            try:
+                grants = list(pool.grants(iid)) if pool is not None else []
+            except Exception:
+                grants = []
+            inst_info[iid] = {
+                "unrestricted": not grants,
+                "available": _instance_persona_ids(plugin, iid),
+            }
+    except Exception:
+        pass
+    return personas, inst_info
+
+
+def set_session_persona(plugin: Any, umo: str, pid: str) -> dict:
+    """设置/清除单个会话的人格覆盖（若该会话在记忆组中则拒绝修改）。"""
+    umo = str(umo or "").strip()
+    pid = str(pid or "").strip()
+    if not umo:
+        raise ValueError("umo 不能为空")
+
+    grp = getattr(plugin, "groups", None)
+    if grp is not None and grp.in_group(umo):
+        gname = grp.group_of(umo)
+        raise ValueError(
+            f"该会话已加入记忆组「{gname}」，已锁定单会话人格修改；"
+            "请到「记忆组」修改组人格或先将它移出该组")
+
+    sp_map = getattr(plugin, "_session_persona", None) or getattr(
+        getattr(plugin, "state", None), "session_persona", None)
+    if sp_map is None:
+        raise RuntimeError("会话人格存储未初始化")
+
+    inst = umo.split(":", 1)[0] if ":" in umo else ""
+    if pid:
+        doc = plugin.personas.resolve(pid)
+        if doc is None:
+            raise ValueError(f"未知人格：{pid}")
+        pool = getattr(plugin, "_persona_pool", None)
+        if pool is not None and inst and not pool.is_available(inst, doc.id):
+            raise ValueError(
+                f"人格 {doc.id} 未授权给实例 {inst}，请先在「人格分配」里授权")
+        old = None
+        try:
+            old = plugin._persona_for(umo)
+        except Exception:
+            old = None
+        sp_map.set(umo, doc.id)
+        notice_map = getattr(plugin, "_persona_switch_notice", None)
+        if isinstance(notice_map, dict) and (old is None or old.id != doc.id):
+            _old_name = old.display_name if old else "之前的角色"
+            notice_map[umo] = (
+                f"人格已切换：你现在扮演的是「{doc.display_name}」"
+                f"（id: {doc.id}），不再是「{_old_name}」。"
+                "从现在起请彻底以新角色的身份、口吻、称呼体系回应，"
+                "不要再用旧角色的自称或人名。"
+            )
+            if callable(getattr(plugin, "_set_group_card", None)) and callable(
+                    getattr(plugin, "_spawn", None)):
+                try:
+                    plugin._spawn(plugin._set_group_card(umo, doc))
+                except Exception:
+                    pass
+    else:
+        sp_map.pop(umo)
+        doc = None
+        try:
+            doc = plugin._persona_for(umo)
+        except Exception:
+            doc = None
+        if doc is not None and callable(getattr(plugin, "_set_group_card", None)) and callable(
+                getattr(plugin, "_spawn", None)):
+            try:
+                plugin._spawn(plugin._set_group_card(umo, doc))
+            except Exception:
+                pass
+    return build_session_params(plugin)
+
+
 def build_session_params(plugin: Any) -> dict:
     """返回规则定义 + 每个规格化会话的覆盖与解析结果（驱动「会话设置」页签）。"""
     from .session_params import (MODE_LABELS, RULE_IDS, RULE_LABELS,
@@ -1840,6 +1977,7 @@ def build_session_params(plugin: Any) -> dict:
         sessions = [s["umo"] for s in build_sessions(plugin)["sessions"]]
     except Exception:
         sessions = []
+    personas, inst_info = _session_persona_choices(plugin)
     rows = []
     for u in sessions:
         priv = _is_private_umo(u)
@@ -1848,8 +1986,10 @@ def build_session_params(plugin: Any) -> dict:
         except Exception:
             r = {"mode": 1, "nsfw": True, "mode_label": "",
                  "inherited": True}
+        pinfo = _session_persona_info(plugin, u)
         rows.append({"umo": u, "is_private": priv,
-                     "override": ov_all.get(u) or None, "resolve": r})
+                     "override": ov_all.get(u) or None, "resolve": r,
+                     "persona": pinfo})
     return {
         "modes": [{"id": m, "label": lbl} for m, lbl in
                   sorted(MODE_LABELS.items())],
@@ -1857,6 +1997,8 @@ def build_session_params(plugin: Any) -> dict:
                   for rid in RULE_IDS],
         "rows": rows,
         "overrides": ov_all,
+        "personas": personas,
+        "persona_instances": inst_info,
     }
 
 
@@ -2252,6 +2394,13 @@ def build_config(plugin: Any, config: Any = None, inst: str = "") -> dict:
             m["id"] for m in plugin._inst_store.discover()]
     except Exception:
         pass
+    # `_special: select_provider` 那些项（记忆固化 / 印象 / 剧情大纲…）在页面上
+    # 渲染成下拉框，数据源就是这里。列不出来就退回文本框，页面自己会兜。
+    try:
+        from .judge import list_chat_provider_ids
+        out["providers"] = list_chat_provider_ids(plugin.context)
+    except Exception:
+        out["providers"] = []
     return out
 
 
@@ -2325,6 +2474,242 @@ def set_config(plugin: Any, values: dict, inst: str = "") -> dict:
             **build_config(plugin, cfg, inst)}
 
 
+# ---------------------------------------------------------------- 年龄线（年龄口径守卫）
+#
+# 这个页签只做三件事：
+#   ① 让用户开关/调参（写的是**插件配置本体**，全局生效，不分实例）；
+#   ② 只读展示"现在拦什么"：默认线索词表 + 拒答判据摘要；
+#   ③ 只读列出"哪些人格卡会被上调年龄"—— 否则用户改完开关也不知道自己在改谁。
+AGE_GUARD_KEYS: tuple[str, ...] = (
+    "age_guard_enabled",
+    "age_guard_only_grok",
+    "age_guard_default_age",
+    "age_guard_rewrite_model",
+    "age_guard_extra_cues",
+    "age_guard_keep_young_descriptors",
+    "age_guard_max_chars",
+    "age_guard_age_up_persona",
+    "age_guard_age_up_mode",
+    "age_guard_stream_guard",
+    "age_guard_sniff_chars",
+    "age_guard_sniff_timeout",
+)
+
+
+def _personas_under_age_floor(plugin: Any) -> list[dict]:
+    """列出人格卡里**出现**低于 21 岁年龄表述的那些（只读展示用）。
+
+    注意语义：`age` 是"第一处能解析出的低龄数字"，**不等于角色现在未成年** ——
+    很多卡会写「四岁那年确诊…」「十岁生日那天…」这类早年经历。守卫并不区分
+    这两者：重试那一次会把所有低于门槛的年龄表述一并上调（见 `age_up_text`），
+    所以这里如实展示"卡里有哪些低龄数字"就够了，别拿它当"未成年名单"。
+    """
+    out: list[dict] = []
+    try:
+        docs = list(plugin.personas.all())
+    except Exception:
+        return out
+    from . import age_guard as ag
+    for d in docs:
+        try:
+            body = (d.skill_body or "") + "\n" + "\n".join(
+                str(v or "") for v in (getattr(d, "content", {}) or {}).values())
+            raw = ag.persona_raw_age(body)
+        except Exception:
+            continue
+        if raw is not None and raw < ag.AGE_FLOOR:
+            out.append({"id": d.id, "name": d.display_name, "age": raw})
+    out.sort(key=lambda x: (x["age"], x["name"]))
+    return out
+
+
+def build_age_guard(plugin: Any) -> dict:
+    """「年龄线」页签：当前配置 + 默认词表 + 拒答特征（只读）。
+
+    Args:
+        plugin: 插件实例。
+
+    Returns:
+        页面渲染所需的全部数据。
+    """
+    from . import age_guard as ag
+
+    def cur(key: str, default: Any) -> Any:
+        try:
+            v = plugin.config.get(key, default)
+        except Exception:
+            return default
+        return default if v is None else v
+
+    try:
+        default_age = int(cur("age_guard_default_age", ag.DEFAULT_AGE))
+    except (TypeError, ValueError):
+        default_age = ag.DEFAULT_AGE
+    try:
+        max_chars = int(cur("age_guard_max_chars", 2000))
+    except (TypeError, ValueError):
+        max_chars = 2000
+    try:
+        sniff_chars = int(cur("age_guard_sniff_chars", 220))
+    except (TypeError, ValueError):
+        sniff_chars = 220
+    try:
+        sniff_timeout = float(cur("age_guard_sniff_timeout", 90.0))
+    except (TypeError, ValueError):
+        sniff_timeout = 90.0
+    up_mode = str(cur("age_guard_age_up_mode", "first") or "first").strip().lower()
+    if up_mode not in ("first", "all"):
+        up_mode = "first"
+    stats = {}
+    try:
+        stats = dict(getattr(plugin, "_stats", {}) or {})
+    except Exception:
+        stats = {}
+    return {
+        "scope": "global",
+        "current": {
+            "age_guard_enabled": bool(cur("age_guard_enabled", True)),
+            "age_guard_only_grok": bool(cur("age_guard_only_grok", True)),
+            "age_guard_default_age": default_age,
+            "age_guard_rewrite_model": str(
+                cur("age_guard_rewrite_model", "") or ""),
+            "age_guard_extra_cues": str(cur("age_guard_extra_cues", "") or ""),
+            "age_guard_keep_young_descriptors": bool(
+                cur("age_guard_keep_young_descriptors", True)),
+            "age_guard_max_chars": max_chars,
+            "age_guard_age_up_persona": bool(
+                cur("age_guard_age_up_persona", True)),
+            "age_guard_age_up_mode": up_mode,
+            "age_guard_stream_guard": bool(
+                cur("age_guard_stream_guard", True)),
+            "age_guard_sniff_chars": sniff_chars,
+            "age_guard_sniff_timeout": sniff_timeout,
+        },
+        "defaults": {
+            "age": ag.DEFAULT_AGE,
+            "age_floor": ag.AGE_FLOOR,
+            "max_chars": 2000,
+            "model": "deepseek-v4.1-flash",
+            "sniff_chars": 220,
+            "sniff_timeout": 90.0,
+            "age_up_mode": "first",
+        },
+        # 只读：默认线索词表（配置里只能追加，改不了这份）
+        "cue_words": list(ag.DEFAULT_AGE_CUES),
+        # 只读：拒答判据摘要（判据本体在 core/output.py::is_safety_refusal）
+        "refusal": {
+            "strong": list(ag.REFUSAL_FEATURES["strong"]),
+            "weak": list(ag.REFUSAL_FEATURES["weak"]),
+            "weak_max_len": ag.REFUSAL_WEAK_MAX_LEN,
+        },
+        # 只读：会被上调年龄的人格卡
+        "personas_under_floor": _personas_under_age_floor(plugin),
+        "stats": {"ageguard_retries": int(stats.get("ageguard_retries", 0))},
+    }
+
+
+def set_age_guard(plugin: Any, values: dict) -> dict:
+    """保存「年龄线」页签的配置（全局：写插件配置本体，不写实例 config.json）。
+
+    Args:
+        plugin: 插件实例。
+        values: 只认 `AGE_GUARD_KEYS` 里的键，其余忽略。
+
+    Returns:
+        与 `build_age_guard` 同构的最新数据。
+
+    Raises:
+        RuntimeError: 一个可保存的键都没有。
+    """
+    vals = {k: v for k, v in (values or {}).items() if k in AGE_GUARD_KEYS}
+    if not vals:
+        raise RuntimeError("没有可保存的年龄线配置项")
+    # inst=DEFAULT_TPL → `set_config` 写 `plugin.config` 并 save_config()，
+    # 与其它"全局"配置（如 pipeline_trace_seconds）同一条路径。
+    set_config(plugin, vals, DEFAULT_TPL)
+    return build_age_guard(plugin)
+
+
+# ---------------------------------------------------------------- 风格库
+STYLE_KEYS: tuple[str, ...] = (
+    "style_bank_enabled",
+    "style_bank_model_keywords",
+    "style_bank_exemplars",
+    "style_bank_max_chars",
+)
+
+
+def build_style_bank(plugin: Any) -> dict:
+    """「风格」页签：当前配置 + 风格卡/词表/样例列表。"""
+    from . import style_bank as sb
+
+    bank = sb.load(plugin._style_bank_path())
+    cfg = plugin.config
+    ex = []
+    for e in (bank.get("exemplars") or []):
+        if not isinstance(e, dict):
+            continue
+        ex.append({
+            "id": str(e.get("id") or ""),
+            "tags": list(e.get("tags") or []),
+            "level": str(e.get("level") or ""),
+            "text": str(e.get("text") or ""),
+            "enabled": bool(e.get("enabled", True)),
+        })
+    return {
+        "enabled": bool(cfg.get("style_bank_enabled", True)),
+        "model_keywords": str(cfg.get("style_bank_model_keywords", "deepseek") or ""),
+        "exemplars_n": int(cfg.get("style_bank_exemplars", 2) or 0),
+        "max_chars": int(cfg.get("style_bank_max_chars", 900) or 900),
+        "card": str(bank.get("card") or ""),
+        "lexicon": str(bank.get("lexicon") or ""),
+        "exemplars": ex,
+        "summary": sb.summarize(bank),
+    }
+
+
+def set_style_bank(plugin: Any, values: dict) -> dict:
+    """保存「风格」页签：配置写全局，卡/词表/样例写 style_bank.json（原子写）。"""
+    from . import style_bank as sb
+
+    vals = {k: v for k, v in (values or {}).items() if k in STYLE_KEYS}
+    if vals:
+        set_config(plugin, vals, DEFAULT_TPL)
+
+    path = plugin._style_bank_path()
+    bank = sb.load(path)
+    changed = False
+    for key in ("card", "lexicon"):
+        if key in (values or {}):
+            bank[key] = str(values.get(key) or "")
+            changed = True
+    if "exemplars" in (values or {}) and isinstance(values.get("exemplars"), list):
+        clean = []
+        for n, e in enumerate(values["exemplars"], 1):
+            if not isinstance(e, dict):
+                continue
+            text = str(e.get("text") or "").strip()
+            if not text:
+                continue
+            clean.append({
+                "id": str(e.get("id") or f"ex-{n}").strip() or f"ex-{n}",
+                "tags": [str(t) for t in (e.get("tags") or []) if str(t).strip()],
+                "level": str(e.get("level") or ""),
+                "text": text,
+                "enabled": bool(e.get("enabled", True)),
+            })
+        bank["exemplars"] = clean
+        changed = True
+    if changed:
+        try:
+            import datetime as _dt
+            bank["updated"] = _dt.date.today().isoformat()
+        except Exception:
+            pass
+        sb.save(path, bank)
+    return build_style_bank(plugin)
+
+
 # ---------------------------------------------------------------- 残留清理
 
 def prune_stale(plugin: Any, *, sessions: list[str] | None = None,
@@ -2367,6 +2752,8 @@ def prune_stale(plugin: Any, *, sessions: list[str] | None = None,
             shutil.rmtree(d, ignore_errors=True)
         if ":" in umo:
             st.session_persona.pop(umo)
+            if getattr(st, "session_convs", None) is not None:
+                st.session_convs.pop(umo)
             st.session_initialized.discard(umo)
         # 注入覆盖：键是 `safe_umo|persona|uid`
         sfx = safe_segment(umo) + "|"
@@ -2669,8 +3056,19 @@ def register(plugin: Any) -> list[str]:
         p = persona or _q("persona")
         priv = is_private or _qb("is_private")
         mode = _qi("msg_mode", 1) if not msg_mode or msg_mode == 1 else msg_mode
-        # 查询串没带 nsfw 时传 None → 由 build_preview 取全局 allow_erotic_content
-        ns = None if str(nsfw or "").strip() == "" else _qb("nsfw", True)
+        # `nsfw` 要从**查询串**读：框架调 handler 时不带参数，
+        # 只写形参永远拿到默认值 —— 旧代码就是这样，页面点「关」也不生效，
+        # 预览永远按全局 allow_erotic_content 显示，看着像"没开 NSFW 也带写法"。
+        raw_ns = str(nsfw or "").strip() or _q("nsfw").strip()
+        ns = None if raw_ns == "" else _qb("nsfw", True)
+        # 带 umo 又没显式指定时，跟随**该会话**的实际开关（而不是全局默认）
+        if ns is None:
+            umo = _q("umo").strip()
+            if umo:
+                try:
+                    ns = bool(plugin._resolve_session_params(umo, priv)[1])
+                except Exception:
+                    ns = None
         return await _wrap(lambda: build_preview(
             plugin, p, is_private=priv, msg_mode=mode, nsfw=ns))
 
@@ -2811,15 +3209,29 @@ def register(plugin: Any) -> list[str]:
         umos = d.get("umos")
         if not isinstance(umos, (list, tuple)):
             umos = [d.get("umo", "")]
-        return await _wrap(lambda: assign_group(
+        res = await _wrap(lambda: assign_group(
             plugin, list(umos), str(d.get("group", ""))))
+        if res.get("ok") and callable(getattr(plugin, "_sync_session_persona_context", None)):
+            for u in (res.get("data") or {}).get("added") or []:
+                try:
+                    await plugin._sync_session_persona_context(u)
+                except Exception:
+                    pass
+        return res
 
     async def groups_remove(payload: dict | None = None):
         d = await _payload(payload)
         umos = d.get("umos")
         if not isinstance(umos, (list, tuple)):
             umos = [d.get("umo", "")]
-        return await _wrap(lambda: remove_group(plugin, list(umos)))
+        res = await _wrap(lambda: remove_group(plugin, list(umos)))
+        if res.get("ok") and callable(getattr(plugin, "_sync_session_persona_context", None)):
+            for u in (res.get("data") or {}).get("removed") or []:
+                try:
+                    await plugin._sync_session_persona_context(u)
+                except Exception:
+                    pass
+        return res
 
     async def groups_create(payload: dict | None = None):
         d = await _payload(payload)
@@ -2829,12 +3241,33 @@ def register(plugin: Any) -> list[str]:
 
     async def groups_delete(payload: dict | None = None):
         d = await _payload(payload)
-        return await _wrap(lambda: delete_group(plugin, str(d.get("name", ""))))
+        name = str(d.get("name", ""))
+        members: list[str] = []
+        try:
+            members = list(plugin.groups.members(name))
+        except Exception:
+            members = []
+        res = await _wrap(lambda: delete_group(plugin, name))
+        if res.get("ok") and members and callable(getattr(plugin, "_sync_session_persona_context", None)):
+            for u in members:
+                try:
+                    await plugin._sync_session_persona_context(u)
+                except Exception:
+                    pass
+        return res
 
     async def groups_persona(payload: dict | None = None):
         d = await _payload(payload)
-        return await _wrap(lambda: set_group_persona(
-            plugin, str(d.get("group", "")), str(d.get("persona", ""))))
+        group = str(d.get("group", ""))
+        res = await _wrap(lambda: set_group_persona(
+            plugin, group, str(d.get("persona", ""))))
+        if res.get("ok") and callable(getattr(plugin, "_sync_session_persona_context", None)):
+            try:
+                for u in plugin.groups.members(group):
+                    await plugin._sync_session_persona_context(u)
+            except Exception:
+                pass
+        return res
 
     async def groups_costars(payload: dict | None = None):
         d = await _payload(payload)
@@ -2864,9 +3297,35 @@ def register(plugin: Any) -> list[str]:
 
     async def config_set(payload: dict | None = None):
         d = await _payload(payload)
-        return await _wrap(lambda: set_config(
-            plugin, (d.get("values") or {}) if isinstance(d, dict) else {},
-            str(d.get("inst") or _q("inst") or "")))
+        vals = (d.get("values") or {}) if isinstance(d, dict) else {}
+        inst = str(d.get("inst") or _q("inst") or "")
+        res = await _wrap(lambda: set_config(plugin, vals, inst))
+        if res.get("ok") and "persona_current" in vals and inst != DEFAULT_TPL:
+            fn = getattr(plugin, "sync_instance_persona_contexts", None)
+            if callable(fn):
+                try:
+                    await fn(inst or getattr(plugin, "_default_inst", ""))
+                except Exception:
+                    pass
+        return res
+
+    # ---- 年龄线（年龄口径守卫）：配置全局，因此不读 inst ----
+    async def age_guard_get():
+        return await _wrap(lambda: build_age_guard(plugin))
+
+    async def age_guard_set(payload: dict | None = None):
+        d = await _payload(payload)
+        return await _wrap(lambda: set_age_guard(
+            plugin, (d.get("values") or {}) if isinstance(d, dict) else {}))
+
+    # ---- 风格库（样例/卡/词表，全局）----
+    async def style_bank_get():
+        return await _wrap(lambda: build_style_bank(plugin))
+
+    async def style_bank_set(payload: dict | None = None):
+        d = await _payload(payload)
+        return await _wrap(lambda: set_style_bank(
+            plugin, d if isinstance(d, dict) else {}))
 
     # ---- 实例 / 人格池（WebUI「人格分配」拖拽页）----
     async def instances():
@@ -2900,11 +3359,33 @@ def register(plugin: Any) -> list[str]:
 
     async def persona_pool_default_(payload: dict | None = None):
         d = await _payload(payload)
-        return await _wrap(lambda: persona_pool_default(
-            plugin, str(d.get("inst", "")), str(d.get("pid", ""))))
+        inst = str(d.get("inst", ""))
+        res = await _wrap(lambda: persona_pool_default(
+            plugin, inst, str(d.get("pid", ""))))
+        if res.get("ok"):
+            fn = getattr(plugin, "sync_instance_persona_contexts", None)
+            if callable(fn):
+                try:
+                    await fn(inst)
+                except Exception:
+                    pass
+        return res
 
     async def session_params():
         return await _wrap(lambda: build_session_params(plugin))
+
+    async def session_persona_set(payload: dict | None = None):
+        d = await _payload(payload)
+        umo = str(d.get("umo", "")).strip()
+        pid = str(d.get("persona", "")).strip()
+        res = await _wrap(lambda: set_session_persona(plugin, umo, pid))
+        if res.get("ok") and umo and callable(
+                getattr(plugin, "_sync_session_persona_context", None)):
+            try:
+                await plugin._sync_session_persona_context(umo)
+            except Exception:
+                pass
+        return res
 
     async def session_privileges():
         return await _wrap(lambda: build_session_privileges(plugin))
@@ -3033,9 +3514,10 @@ def register(plugin: Any) -> list[str]:
     add("/graph/search", graph_search_, ["GET"], "图谱路关键词检索")
     add("/interactions", interactions, ["GET"], "戳一戳/连发/撤回/TTS/分段统计")
     add("/proactive", proactive, ["GET"], "主动消息调度状态与候选")
-    add("/session-params", session_params, ["GET"], "会话发言参数（模式/规则/解析结果）")
+    add("/session-params", session_params, ["GET"], "会话发言参数（模式/规则/解析结果/人格）")
     add("/session-params/set", session_params_set, ["POST"], "写入某会话的发言参数覆盖")
     add("/session-params/clear", session_params_clear, ["POST"], "清除某会话发言参数覆盖")
+    add("/session-params/persona", session_persona_set, ["POST"], "设置/清除单个会话的人格覆盖（入组锁定）")
     add("/session-privileges", session_privileges, ["GET"],
         "分会话特权用户（全局+覆盖+每会话生效名单）")
     add("/session-privileges/set", session_privileges_set, ["POST"],
@@ -3056,6 +3538,14 @@ def register(plugin: Any) -> list[str]:
         "把一个副人格移出某会话的同台")
     add("/config", config_get, ["GET"], "读取插件配置（schema + 当前值）")
     add("/config/set", config_set, ["POST"], "批量修改配置并保存、热同步")
+    add("/age_guard", age_guard_get, ["GET"],
+        "年龄口径守卫：当前配置、默认线索词表与拒答特征（只读）")
+    add("/age_guard", age_guard_set, ["POST"],
+        "保存年龄口径守卫配置（全局，不分实例）")
+    add("/style_bank", style_bank_get, ["GET"],
+        "风格库：风格卡 / 用词表 / 样例列表（全局）")
+    add("/style_bank", style_bank_set, ["POST"],
+        "保存风格库：配置写全局，卡/词表/样例写 style_bank.json")
     add("/instances", instances, ["GET"], "实例清单（配置/授权/记忆库）")
     add("/instances/orphans", instances_orphans, ["GET"],
         "磁盘上还在、AstrBot 里已删除的实例")

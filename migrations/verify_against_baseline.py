@@ -34,13 +34,10 @@ sys.path.insert(0, str(PLUGIN))
 from core.paths import PERSONAS_DIR  # noqa: E402
 from core.persona import model as P  # noqa: E402
 from core.persona import render as R  # noqa: E402
-import os
 
-BASELINE_JSON = Path(os.environ.get("CHATCORE_BASELINE")
-                     or "_请设置环境变量_CHATCORE_BASELINE_")
+BASELINE_JSON = Path(r"I:\Program Files\AstrBot\.chatcore_neo_work\baseline\baseline.json")
 BASELINE_DIR = BASELINE_JSON.parent
-OLD_SKILLS = Path(os.environ.get("CHATCORE_OLD_SKILLS")
-                 or "_请设置环境变量_CHATCORE_OLD_SKILLS_")
+OLD_SKILLS = Path(r"I:\Program Files\AstrBot\Astrbot_Env\.astrbot\data\skills")
 REPORT = Path(__file__).resolve().parent / "verify_against_baseline_report.json"
 
 SCENARIO_ARGS = {
@@ -91,8 +88,7 @@ def reproduce_framework_cache_bug() -> dict:
     """
     out: dict = {"reproduced": False}
     try:
-        sys.path.insert(0, os.environ.get("CHATCORE_WORK_DIR")
-                        or str(BASELINE_DIR.parent))
+        sys.path.insert(0, r"I:\Program Files\AstrBot\.chatcore_neo_work")
         import importlib
         be = importlib.import_module("baseline_extract")
         ns = be.load_old_namespace()

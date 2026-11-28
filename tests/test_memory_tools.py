@@ -16,8 +16,7 @@ from pathlib import Path
 PLUGIN = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PLUGIN))
 sys.path.insert(0, str(PLUGIN.parent))
-import _env  # noqa: E402
-_APP = _env.app()
+_APP = Path(r"I:\Program Files\AstrBot\backend\app")
 if _APP.is_dir():
     sys.path.insert(0, str(_APP))
 
@@ -32,7 +31,7 @@ Neo = plugin_main.ChatCoreNeoPlugin
 class _Ev:
     """最小事件桩：够这两个工具用。"""
 
-    def __init__(self, umo, uid="100000001", name="翼龙", private=False):
+    def __init__(self, umo, uid="179778575", name="翼龙", private=False):
         self.umo = umo
         self.uid = uid
         self.name = name
@@ -52,7 +51,7 @@ class _Ev:
         return self.name
 
     def get_group_id(self):
-        return "200000001"
+        return "132292540"
 
 
 def _tool_plugin():
@@ -69,7 +68,7 @@ def _run(coro):
     return asyncio.run(coro)
 
 
-UMO = "Banyan:GroupMessage:200000001"
+UMO = "Banyan:GroupMessage:132292540"
 
 
 # ---------------------------------------------------------------- search
@@ -143,7 +142,7 @@ def test_memory_note_writes_immediately_and_maxes_importance():
 
 def test_memory_note_from_private_chat_counts_as_privileged():
     p = _tool_plugin()
-    umo = "Banyan:FriendMessage:100000001"
+    umo = "Banyan:FriendMessage:179778575"
     out = json.loads(_run(p.memory_note_tool(
         _Ev(umo, private=True), text="他讨厌早起", kind="preference")))
     assert out["success"] is True

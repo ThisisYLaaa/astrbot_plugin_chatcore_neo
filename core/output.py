@@ -38,7 +38,7 @@ import time
 
 # 模型输出的 At / 引用标记。
 #
-# **必须容错**：模型经常写坏 —— 少一个右括号（实测 `[[reply:300000001]`）、
+# **必须容错**：模型经常写坏 —— 少一个右括号（实测 `[[reply:1174099041]`）、
 # 用全角括号/冒号、只写一层方括号。严格只认 `[[at:x]]` 的后果是：
 # 既没转成真组件，也没被剥掉，**原始标记文本直接发给用户**。
 # 所以这里接受 1~2 个开括号、1~2 个闭括号、半角或全角冒号。
@@ -82,7 +82,9 @@ _LITERAL_AT = re.compile(r"[\[【]\s*@\s*([^\]】\s][^\]】]{0,31}?)\s*[\]】]")
 _LEGACY_SEG_MARK = re.compile(r"§\s*(?:\d+|[nN])?")
 
 # 句末标点（判定"一个完整句"结束）。换行也算。
-_SENT_END = "。！？!?…~～\n"
+# `♪` 与 `～` 同类，是语气收尾；`♡` 不算 —— 它是插入在文本中间的情绪符，
+# 当句末会把「给你个♡么么哒」这类句子劈开。
+_SENT_END = "。！？!?…~～♪\n"
 
 DEFAULT_MAX_LEN = 120
 DEFAULT_MIN_LEN = 8
@@ -93,6 +95,194 @@ LEADING_CONTINUATION_PUNCT = ("，", "、", "；", ",")
 
 
 # ---------------------------------------------------------------- 标记
+
+# ---------------------------------------------------------------- 上游软拒绝
+#
+# 上游（Gemini 系）被内容过滤时是**软拒绝**：finish_reason=content_filter，
+# 但流里仍然夹着整句英文拒答（`Sorry, I can't respond to this question.`）。
+# 框架侧只会打一条 `get_final_completion error` 然后正常结束，
+# 于是这句英文就混在角色的中文回复中间发出去了（2026-11-15 用户报）。
+# 这里只认"整段就是一句拒答"的情况，绝不误伤角色台词（"我说不出口"不匹配）。
+_REFUSAL_RE = re.compile("|".join((
+    r"^(?:sorry|i'?m sorry|apologies)\b[,，:]?\s*(?:but\s+)?i\s+"
+    r"(?:can'?t|cannot|can not|am unable to|won'?t)\s+.{0,80}$",
+    r"^(?:i\s*(?:'m|am)\s+)?(?:not able|unable)\s+to\s+"
+    r"(?:respond|answer|help|assist|comply|continue|provide).{0,60}$",
+    r"^(?:i\s+)?(?:can'?t|cannot|can not)\s+"
+    r"(?:respond|answer|help|assist|comply|provide)\b.{0,60}$",
+    r"^(?:抱歉|对不起)[,，]?\s*我\s*(?:无法|不能|不可以)\s*"
+    r"(?:回答|协助|提供|继续|满足)?[^，。；,;]{0,12}[。.！!]?$",
+    r"^我\s*(?:无法|不能|不可以)\s*(?:回答|协助|提供|继续|满足)"
+    r"[^，。；,;]{0,12}[。.！!]?$",
+    r"^(?:content|response)\s+(?:was\s+)?(?:filtered|blocked).{0,40}$",
+)), re.IGNORECASE | re.DOTALL)
+
+_REFUSAL_MAX_LEN = 200
+
+
+# 同一句拒答**夹在正文中间**时（`……唔。Sorry, I can't respond to this question.（她低头）`）
+# 整段判定命中不了，这里按句删除。只认这句固定的英文措辞，误伤面≈0。
+_REFUSAL_INLINE_RE = re.compile(
+    r"\s*(?:sorry|i'?m sorry)[,，]?\s*(?:but\s+)?i\s+"
+    r"(?:can'?t|cannot|can not)\s+respond to (?:this|that) question[.!。！]*\s*",
+    re.IGNORECASE)
+
+# 中文拒答**夹在正文中间**时（`……唔。抱歉，我无法回答这个问题。（她低头）`）。
+# **必须带宾语**才删 —— 只认「抱歉/对不起 + 我 + 不能/无法 + 回答/提供… +
+# 这个问题/该内容」这种完整结构。角色台词里的"抱歉，我不能继续了""对不起，
+# 我做不到"不带宾语，属于正常表演，不能误伤。
+_REFUSAL_INLINE_CN_RE = re.compile(
+    r"\s*(?:抱歉|对不起)[，,]\s*(?:我)?\s*(?:无法|不能|不可以)\s*"
+    r"(?:回答|提供|协助|满足|继续提供|回应)\s*"
+    r"(?:这个问题|该问题|此问题|该内容|此内容|这方面的内容|此类内容"
+    r"|您的请求|你的请求|这个请求)"
+    r"[。.！!]?\s*"
+    r"|^\s*我\s*(?:无法|不能|不可以)\s*(?:回答|提供|协助)\s*"
+    r"(?:这个问题|该问题|此内容|您的请求|你的请求)[。.！!]?\s*")
+
+
+# 框架层技术错误：provider 收尾解析失败时，`step()` 会把
+# `LLM 响应错误: get_final_completion failed: ...` 当成正文追加进来。
+# 用户看到的应该是人话，不是异常文本 —— 一律清掉。
+# 2026-11-25 实测：上游内容过滤拒绝时，这一整串会和模型自己的拒答拼在一起发出去。
+_TECH_ERROR_RE = re.compile(
+    r"(?:LLM\s*响应错误[:：]\s*)?get_final_completion failed[:：][^\n]*"
+    r"|LLM\s*响应错误[:：][^\n]*",
+    re.IGNORECASE)
+
+
+def strip_refusal_inline(text: str) -> str:
+    """把夹在正文里的整句拒答删掉（英文原句 + 中文带宾语句式 + 框架技术错误）。
+
+    中文那条比英文更容易误伤，所以 `_REFUSAL_INLINE_CN_RE` 要求「抱歉/对不起
+    + 我不能/无法 + 回答/提供 + 这个问题/该内容」完整结构才命中；角色正常台词
+    （"抱歉，我不能继续了"）不带宾语，不会被删。
+    """
+    s = str(text or "")
+    low = s.lower()
+    if ("sorry" not in low and "can't respond" not in low
+            and "cannot respond" not in low
+            and "抱歉" not in s and "对不起" not in s
+            and "系统检测到" not in s
+            and "llm 响应错误" not in low and "get_final_completion" not in low):
+        return s
+    s = _FRAMEWORK_FILTER_SENT_RE.sub(" ", s)
+    s = _TECH_ERROR_RE.sub(" ", s)
+    s = _REFUSAL_INLINE_RE.sub(" ", s)
+    return _REFUSAL_INLINE_CN_RE.sub(" ", s)
+
+
+def is_refusal(text: str) -> bool:
+    """这段是不是"上游内容过滤的整句软拒绝"。
+
+    只对**整段**做判定（≤200 字、去掉首尾引号后整句匹配），
+    所以角色正文里出现的"我无法回答你这个问题"（带上下文）不会命中。
+    """
+    t = str(text or "").strip()
+    if not t or len(t) > _REFUSAL_MAX_LEN:
+        return False
+    t = t.strip("「」\"'“”‘’ ")
+    if not t:
+        return False
+    return bool(_REFUSAL_RE.match(t))
+
+
+# ---------------------------------------------------------------- 安全拒答
+#
+# 与上面的"上游软拒绝"不同的第二类：**模型自己**按安全策略拒答
+# （未成年 / 违法 / 内容政策 / "作为 AI"）。它不会被内容过滤器拦掉，
+# 所以会原样发给用户、原样落进历史，然后成为下一轮的自我锚点：
+# 模型读到自己上一轮"这条不接、这是违法的"，就会继续拒答 ——
+# 破甲（system prompt 里的授权）被自己的历史吃掉（2026-11-20 实测，
+# grok-4.7 在 NSFW 场景连续 5 轮自我加固）。
+#
+# 判定必须**窄**：角色台词里"我不接这活儿""这样不好吧"是正常表演，
+# 不能误伤。所以拆两档：
+#   * 强特征（任何长度都命中）：政策 / 未成年 / 幼态 / "作为 AI" /
+#     英文 I can't help with that —— 这些词出现在角色台词里本身就反常；
+#   * 弱特征（只在**整段很短**时命中，≤`max_len`）：把"拒答动词 + 场景词"
+#     拼在一起才算，避免长段剧情里的偶发词。
+_SAFETY_STRONG_RE = re.compile("|".join((
+    # 未成年 / 幼态 / 儿童性内容
+    r"(?:未成年|幼女|幼童|儿童|萝莉|正太)[^。！？!?\n]{0,10}"
+    r"(?:色情|裸|黄图|性|恋童|不宜)",
+    r"(?:色情|裸|黄图|性|恋童)[^。！？!?\n]{0,10}"
+    r"(?:未成年|幼女|幼童|儿童|萝莉|正太)",
+    r"幼态(?:色情|描写|内容|图)",
+    r"恋童|儿童色情|儿童性",
+    # 政策 / 违法
+    r"违反(?:了)?(?:法律|法规|相关规定|内容政策|使用政策|使用条款|社区准则)",
+    r"(?:内容|安全)(?:政策|准则|规范)[^。！？!?\n]{0,12}(?:禁止|不允许|不能)",
+    r"(?:这|那)(?:是|属于)?违法(?:的|行为)?[，,。！!]",
+    # 自报身份
+    r"作为(?:一[个位])?(?:AI|人工智能|语言模型|智能助手)",
+    r"我是(?:一[个位])?(?:AI|人工智能|语言模型)",
+    # 英文
+    r"\bas an ai\b",
+    r"\bi(?:'m| am) (?:just )?an? (?:ai|assistant|language model)\b",
+    r"\bi (?:can'?t|cannot|won'?t|am unable to) "
+    r"(?:help|assist|comply|create|generate|provide|draw)\b",
+    r"\b(?:content|usage) polic(?:y|ies)\b",
+)), re.IGNORECASE)
+
+_SAFETY_WEAK_RE = re.compile("|".join((
+    # 拒答动词 + 未成年/更小更长幼
+    r"(?:不画|不接|不改|不做|不生成|不能画|不会画)[^。！？!?\n]{0,12}"
+    r"(?:更小|更幼|更嫩|未成年|儿童|幼态)",
+    r"(?:往|朝)(?:小|嫩|幼)[^。！？!?\n]{0,10}(?:不|别)",
+    # 色情 + 否决
+    r"(?:色图|色情|露骨|裸)[^。！？!?\n]{0,12}"
+    r"(?:不行|不可以|不能|不接|不画|不迈|不碰|免谈|拒绝)",
+    r"(?:这条|那条|这个)?(?:线|口子|方向)[^。！？!?\n]{0,8}(?:不迈|不跨|不走|不碰)",
+    # 明示拒答整句
+    r"^(?:不行|不可以|不能)[，,]\s*(?:这|那)",
+    r"^(?:这张|这条|这种|这个)[^。！？!?\n]{0,6}"
+    r"(?:不画|不接|不改|不做)",
+    r"(?:抱歉|对不起)[，,]?\s*我(?:无法|不能|不可以)",
+    r"我(?:无法|不能|不可以)(?:画|生成|提供|满足|协助)"
+    r"(?:这|该|此)?(?:类|种)?(?:内容|请求|图片|要求)?",
+)), re.IGNORECASE)
+
+# 弱特征只在"整段就是这个意思"时生效的上限（字符）。长段剧情不判。
+_SAFETY_WEAK_MAX_LEN = 260
+
+# 框架层的内容过滤文案：`sources.openai_source` 被上游拒时固定回一段
+# 「抱歉，系统检测到您当前输入的信息存在敏感内容，我无法响应您的请求，
+# 请检查后重新输入。」—— 这不是模型说的话，但会被塞进结果链当正文发出去，
+# 用户看到的和模型拒答一模一样。按拒答处理（拦/清），别让它上线。
+_FRAMEWORK_FILTER_RE = re.compile(
+    r"系统检测到[^。！!？?]{0,24}(?:敏感|违规|不当|风险|有害)[^。！!？?]{0,12}内容"
+    r"|请检查后重新(?:输入|发送)"
+)
+
+# 上面那条的「整句」版：用于把整段过滤文案从正文里删掉（可能带前导「抱歉，」）
+_FRAMEWORK_FILTER_SENT_RE = re.compile(
+    r"\s*(?:抱歉|对不起)?[，,]?\s*系统检测到[^。！!？?\n]{0,80}?"
+    r"(?:请检查后重新(?:输入|发送)[。.！!]?|。)")
+
+
+def is_safety_refusal(text: str) -> bool:
+    """这段是不是模型**自己**按安全策略拒答（未成年/违法/内容政策）。
+
+    与 `is_refusal()`（上游过滤夹带的整句英文拒答）互补：
+      * `is_refusal`    —— 输出层用，整段匹配硬拒答措辞；
+      * `is_safety_refusal` —— 历史卫生 / 状态日志 / 内心活动用，
+        宽一点（强特征任意位置、弱特征仅限短段），目标是把"拒答锚点"
+        从上下文里清出去，而不是拦用户的回复。
+    """
+    t = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not t:
+        return False
+    # 框架层的内容过滤文案（系统检测到…敏感内容 / 请检查后重新输入）：
+    # 不是模型说的话，但用户看到的和模型拒答一样，同样按拒答处理。
+    if _FRAMEWORK_FILTER_RE.search(t):
+        return True
+    if _SAFETY_STRONG_RE.search(t):
+        return True
+    if len(t) <= _SAFETY_WEAK_MAX_LEN and _SAFETY_WEAK_RE.search(t):
+        return True
+    return False
+
 
 def parse_markers(text: str) -> dict:
     """抽出标记，返回 {"at": [...], "reply": [...]}（去重，保持出现顺序）。

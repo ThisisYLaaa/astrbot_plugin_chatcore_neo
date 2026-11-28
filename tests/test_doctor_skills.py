@@ -22,7 +22,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from core.paths import SKILLS_DIR  # noqa: E402
 from core.persona import doctor as doc  # noqa: E402
-import _env  # noqa: E402
 
 
 def test_skill_name_dirs_includes_workspace_skills():
@@ -40,7 +39,8 @@ def test_skill_name_dirs_includes_workspace_skills():
 def test_skill_name_dirs_includes_builtin_skills():
     """内置插件的技能也要算进去，否则会被误报为悬空。"""
     names = doc._skill_name_dirs()
-    builtin = (_env.app() / "astrbot" / "builtin_stars" / "astrbot" / "skills")
+    builtin = Path(r"I:\Program Files\AstrBot\backend\app\astrbot"
+                   r"\builtin_stars\astrbot\skills")
     if not builtin.is_dir():
         from run_tests import Skip
         raise Skip("找不到内置插件技能目录")

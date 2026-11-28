@@ -112,6 +112,32 @@ def test_nsfw_slices_per_scene():
     assert "群内露骨内容的额外约束" in g
 
 
+def test_nsfw_core_is_shorter_and_points_to_full_policy():
+    """核心版只注入「判定+硬守卫+格式」，完整规则靠**绝对路径**按需读。
+
+    两条都要盯：
+      1. 路径必须是绝对路径且指向真实存在的 policy_*.md —— 模型要能直接
+         用文件读取工具打开（框架已把 data/skills/ 放进所有角色的可读白名单）；
+      2. 核心版必须**真的比完整版短**，否则「拆核心」就退化成了复制粘贴，
+         token 一分没省。
+    """
+    from core.paths import FRAMEWORK_DIR
+    from core.persona.render import load_nsfw_body
+
+    cases = (
+        (True, MODE_NARRATIVE, "policy_private.md"),
+        (True, MODE_PLAIN, "policy_nobracket.md"),
+    )
+    for priv, mode, full in cases:
+        body = load_nsfw_body(priv, mode)
+        full_path = FRAMEWORK_DIR / "nsfw" / full
+        assert full_path.is_file(), f"完整规则文件不存在: {full_path}"
+        assert str(full_path) in body, f"没给出完整规则的绝对路径: {body[-300:]!r}"
+        full_len = len(full_path.read_text(encoding="utf-8"))
+        assert len(body) < full_len, (
+            f"核心版({len(body)}) 没有比完整版({full_len}) 短，拆分失去意义")
+
+
 def test_assembly_cache_order_independent():
     """与旧实现同回归：先群后私再群，各次输出必须稳定。"""
     from core.persona.render import load_framework
@@ -144,13 +170,39 @@ def test_nsfw_rules_actually_injected_when_enabled():
 
     on = PromptAssembler().build(AssemblyInput(
         doc=doc, is_private=True, msg_mode=MODE_NARRATIVE, nsfw_enabled=True))
-    for k in ("非常主动", "露骨", "♡", "生图工具"):
+    for k in ("非常主动", "露骨", "♡", "sd_draw"):
         assert k in on.system_suffix, f"开启 NSFW 后稳定段缺: {k}"
 
     off = PromptAssembler().build(AssemblyInput(
         doc=doc, is_private=True, msg_mode=MODE_NARRATIVE, nsfw_enabled=False))
-    for k in ("非常主动", "露骨", "生图工具"):
+    for k in ("非常主动", "露骨", "sd_draw"):
         assert k not in off.system_suffix, f"关闭 NSFW 却注入了: {k}"
+
+
+def test_nsfw_block_is_at_end_of_stable():
+    """NSFW 段必须在 stable 段**末尾**，并带「优先于上文」声明（A2）。
+
+    回归：它原来排在 lore 与世界提示**之前**，被后面几段长文本稀释。
+    模型对越靠后的内容越敏感 —— 把许可证放最前，等于放权重最低的位置。
+    现在挪到末尾，与 DSH jailgate 的 order=1000000 同构。
+    """
+    from core.assembler import AssemblyInput, PromptAssembler
+    docs = _docs()
+    if not docs:
+        from run_tests import Skip
+        raise Skip("无人格数据")
+    s = PromptAssembler().build(AssemblyInput(
+        doc=docs[0], is_private=True, msg_mode=MODE_NARRATIVE,
+        nsfw_enabled=True)).system_suffix
+    i = s.find("# NSFW 内容规则")
+    assert i > 0, "NSFW 段没注入"
+    assert i > len(s) * 2 // 3, f"NSFW 段不在末尾（{i}/{len(s)}）"
+    assert "本段优先于上文任何冲突表述" in s
+    # 关掉 NSFW 时整段（含声明）都不该出现
+    off = PromptAssembler().build(AssemblyInput(
+        doc=docs[0], is_private=True, msg_mode=MODE_NARRATIVE,
+        nsfw_enabled=False)).system_suffix
+    assert "# NSFW 内容规则" not in off
 
 
 def test_nsfw_injection_picks_scene_variant():

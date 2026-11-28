@@ -414,7 +414,7 @@ def test_gate_lets_simulated_events_through():
     """合成事件（戳一戳回应 / 主动消息）**不能**被命令闸门拦掉。
 
     线上实录（群里戳一戳）：
-        戳一戳已重入管道 umo='...:GroupMessage:200000001' 成功=True
+        戳一戳已重入管道 umo='...:GroupMessage:132292540' 成功=True
         闸门拦截：唤醒前缀唤醒，未 @/引用机器人　文本='（对方戳了你一下）'
 
     根因：`synthesize_event` 必然把 `is_at_or_wake_command` 置真，而闸门第 ③ 条
@@ -588,7 +588,7 @@ def test_proactive_round_has_no_at_target():
     """
     from core import compat
     p = _neo()
-    ev = FakeEvent("（主动开口）", umo="Sui:GroupMessage:1", uid="300000004")
+    ev = FakeEvent("（主动开口）", umo="Sui:GroupMessage:1", uid="3101198768")
     compat.mark_simulated(ev, source="proactive")
     req = _Req()
     asyncio.run(Neo.on_llm_request(p, ev, req))
@@ -596,20 +596,20 @@ def test_proactive_round_has_no_at_target():
     dyn = req.dynamic()
     assert "本轮没有可用的引用 / @ 目标" in dyn, \
         f"主动消息仍然给模型登记了 @ 目标: {dyn[-400:]!r}"
-    assert "[[at:300000004]]" not in dyn, \
+    assert "[[at:3101198768]]" not in dyn, \
         "主动消息把模板里那个固定的人登记成了 @ 目标"
 
 
 def test_real_group_reply_still_has_at_target():
     """真实群消息照旧要给出 @ 目标（别把功能一起修没了）。"""
     p = _neo()
-    ev = FakeEvent("在吗", umo="Sui:GroupMessage:1", uid="300000004",
+    ev = FakeEvent("在吗", umo="Sui:GroupMessage:1", uid="3101198768",
                    at_bot=True)          # 硬触发 → 不走概率决策
     req = _Req()
     asyncio.run(Neo.on_llm_request(p, ev, req))
     assert p._last_error == "", f"注入抛异常: {p._last_error}"
     dyn = req.dynamic()
-    assert "[[at:300000004]]" in dyn, f"真实消息的 @ 目标丢了: {dyn[-400:]!r}"
+    assert "[[at:3101198768]]" in dyn, f"真实消息的 @ 目标丢了: {dyn[-400:]!r}"
 
 
 # ═══════════════ 消息里提到的角色：资料注入 ═══════════════

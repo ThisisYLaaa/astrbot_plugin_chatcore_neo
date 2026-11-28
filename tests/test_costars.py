@@ -16,8 +16,7 @@ from pathlib import Path
 PLUGIN = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PLUGIN))
 sys.path.insert(0, str(PLUGIN.parent))
-import _env  # noqa: E402
-_APP = _env.app()
+_APP = Path(r"I:\Program Files\AstrBot\backend\app")
 if _APP.is_dir():
     sys.path.insert(0, str(_APP))
 
@@ -255,7 +254,7 @@ def _costar_plugin():
 def test_speaker_names_gate():
     """角色名集合的闸门：剧情模式 **且** 本会话确有副人格才给出。"""
     p = _costar_plugin()
-    umo = "Banyan:FriendMessage:100000001"
+    umo = "Banyan:FriendMessage:179778575"
     assert p._speaker_names(umo, True) == [], "没开同台 → 不处理"
 
     co = p.personas.ids()[1]

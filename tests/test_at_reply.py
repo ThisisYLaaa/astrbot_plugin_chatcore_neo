@@ -23,7 +23,7 @@ from core.inject import build_marker_block  # noqa: E402
 from core.output import (fix_literal_mentions, parse_markers,  # noqa: E402
                          strip_markers)
 
-UID, NAME, MID = "100000001", "江一楠", "300000002"
+UID, NAME, MID = "179778575", "江一楠", "748159263"
 
 
 # ---------------------------------------------------------------- 协议说明
@@ -112,13 +112,13 @@ def test_output_layer_has_sender_context():
 # ---------------------------------------------------------------- 容错解析
 
 def test_marker_missing_one_bracket_still_parsed():
-    """**日志实测**：模型写成 `[[reply:300000001]`（少一个右括号）。
+    """**日志实测**：模型写成 `[[reply:1174099041]`（少一个右括号）。
 
     旧正则要求两个 `]]` → 既没转成引用，也没被剥掉 →
     **原始标记文本直接发给了用户**。模型写坏标记是常态，解析必须容错。
     """
-    text = "[[reply:300000001] 引用好啦，这次不艾特你，这样对了吧~"
-    assert parse_markers(text)["reply"] == ["300000001"]
+    text = "[[reply:1174099041] 引用好啦，这次不艾特你，这样对了吧~"
+    assert parse_markers(text)["reply"] == ["1174099041"]
     left = strip_markers(text)
     assert "[" not in left and "reply" not in left, left
     assert left == "引用好啦，这次不艾特你，这样对了吧~", left

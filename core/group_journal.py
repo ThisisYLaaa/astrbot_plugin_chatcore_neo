@@ -25,6 +25,7 @@ import json
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
 _MAX_ENTRIES = 1200
 _KEEP_SEC = 24 * 3600
@@ -66,6 +67,7 @@ class GroupJournal:
                     "t": float(e.get("t") or 0),
                     "q": str(e.get("q") or ""),
                     "a": str(e.get("a") or ""),
+                    "p": str(e.get("p") or ""),
                 })
             self._entries = out[-_MAX_ENTRIES:]
 
@@ -97,7 +99,8 @@ class GroupJournal:
 
     # ------------------------------------------------------------ 写
     def add(self, group: str, umo: str, uid: str,
-            user: str, reply: str, ts: float | None = None) -> None:
+            user: str, reply: str, ts: float | None = None,
+            persona: str = "") -> None:
         group = str(group or "").strip()
         if not group or group == umo:
             return
@@ -105,11 +108,14 @@ class GroupJournal:
         reply = str(reply or "").strip()
         if not user and not reply:
             return
-        entry = {
+        entry: dict[str, Any] = {
             "g": group, "u": str(umo), "uid": str(uid),
             "t": float(ts if ts is not None else time.time()),
             "q": user[:600], "a": reply[:1200],
         }
+        pid = str(persona or "").strip()
+        if pid:
+            entry["p"] = pid
         with self._lock:
             self._entries.append(entry)
             try:
@@ -127,17 +133,24 @@ class GroupJournal:
 
     # ------------------------------------------------------------ 读
     def recent(self, group: str, uid: str, *, exclude_umo: str = "",
-               window_sec: float = 3600.0, limit: int = 5) -> list[dict]:
-        """同一组、同一用户、**其他会话**、窗口内最近 N 条（时间正序返回）。"""
+               window_sec: float = 3600.0, limit: int = 5,
+               persona: str = "") -> list[dict]:
+        """同一组、同一用户、**其他会话**、窗口内最近 N 条（时间正序返回）。
+
+        传入 `persona` 时，只返回同人格产生的条目（未带人格标签的历史旧条目
+        也一起过滤，避免切换人格后把旧人格在别的会话里说的话当成当前人格）。
+        """
         group = str(group or "").strip()
         uid = str(uid or "").strip()
         if not group or not uid:
             return []
+        pid = str(persona or "").strip()
         cutoff = time.time() - max(1.0, float(window_sec))
         with self._lock:
             hits = [e for e in self._entries
                     if e["g"] == group and e["uid"] == uid
-                    and e["u"] != exclude_umo and e["t"] >= cutoff]
+                    and e["u"] != exclude_umo and e["t"] >= cutoff
+                    and (not pid or (e.get("p") or "") == pid)]
         hits.sort(key=lambda e: e["t"])
         return hits[-max(1, int(limit)):]
 

@@ -44,7 +44,7 @@ from core.tts import TTS  # noqa: E402
 
 CFG = {
     "initial_affection": 65, "initial_lewdness": 20, "initial_depravity": 0,
-    "privilege_qids": ["100000001"], "persona_current": "",
+    "privilege_qids": ["179778575"], "persona_current": "",
     "attention_bubble_base": 0.03, "attention_active_cap": 0.3,
     "attention_decay_minutes": 3.0, "attention_hard_boost": 0.1,
     "attention_cooldown": 20.0, "attention_backoff": 0.5,
@@ -148,7 +148,14 @@ class FakePlugin:
         self.config = _Cfg(CFG)
         # —— 实例化 API：webadmin 的 builder 会切实例上下文、读实例配置 ——
         self._default_inst = "Sui"
-        self._inst_cfgs = {"Sui": _Cfg({**CFG, "privilege_uid": "100000001"})}
+        self._inst_cfgs = {"Sui": _Cfg({**CFG, "privilege_uid": "179778575"})}
+        # 撤回拍一拍 / 流式统计：wiring 测试会扫 `self.X.get(...)`，
+        # 替身缺了就会被判成"main.py 用了不存在的属性"。
+        self._recall_poke_claims = {}
+        self._recall_poke_at = {}
+        self._stream_stats = {"turns": 0, "segments": 0, "chars": 0,
+                              "errors": 0, "last_error": "",
+                              "last_turn_ms": 0, "degraded": 0, "refusals": 0}
         self._inst_store = _InstStore()
         self._stats = {"llm_request": 1, "injected": 1, "stripped": 0,
                        "state_updates": 1, "errors": 0}
@@ -173,7 +180,7 @@ class FakePlugin:
         self._session_privileges = JsonMap(root / "_session_privileges.json")
         # Privilege 已改为「实例级单特权用户」：uid_of(inst) 或固定 uid，
         # 不再接受 qids/per_session（旧签名会让整个 fixture 起不来）。
-        self.privilege = Privilege(uid="100000001")
+        self.privilege = Privilege(uid="179778575")
         self.groups = MemoryGroups(root / "groups.json")
         self.costars = CoStarStore(root / "_session_costars.json")
         self.attention = AttentionManager(bubble_base=0.03, active_cap=0.3,
@@ -207,17 +214,27 @@ class FakePlugin:
         self.templates = EventTemplateStore(root / "event_templates.json")
         self.assembler = PromptAssembler()
         self._session_persona = self.state.session_persona
+        self._session_convs = self.state.session_convs
         self._initialized = self.state.session_initialized
+        self._conv_locks: dict = {}
         self._session_params = JsonMap(root / "_session_params.json")
+        # NSFW 剧情 flag（main.py::__init__ 同名属性）：立起来后每轮注入大纲，
+        # 剧情结束由工具放下。替身缺了会被 wiring 测试判成"属性拼错"。
+        from core.nsfw_plot import PlotStore
+        self._nsfw_plot = PlotStore(root / "_nsfw_plot.json")
         self._user_names = JsonMap(root / "_user_names.json")
         self._group_names = JsonMap(root / "_group_names.json")
         self._intent_last: dict = {}
         self._active_triggers: dict = {}
-        # 撤回拍一拍的节流表（对齐 main.py:__init__，缺了会让接线静态检查报盲点）
-        self._recall_poke_claims: dict = {}
-        self._recall_poke_at: dict = {}
         self._persona_switch_notice: dict = {}
         self._live: dict = {}
+        # 年龄口径守卫的运行态（main.py::__init__ 同名属性）：缓存本轮 system
+        # prompt + 「本轮已重试过」标记。替身缺了会被 wiring 测试判成"属性拼错"。
+        self._ageguard_sys: dict = {}
+        self._ageguard_retried: dict = {}
+        # 本轮对话模型名（守卫只对 grok 系启用）+ 「不是 grok」日志去重
+        self._ageguard_model: dict = {}
+        self._ageguard_skip_logged: dict = {}
         self._mem_tasks: set = set()
         self._last_parts = None
         self.web_paths: list = []
@@ -648,7 +665,7 @@ def test_sessions_filter_stale_umo_and_uid():
     # 归不到人的：群号不是用户，没法算成谁的印象
     d0 = p.state.root / "_impressions"
     d0.mkdir(parents=True, exist_ok=True)
-    (d0 / "Banyan_GroupMessage_100000001.json").write_text(
+    (d0 / "Banyan_GroupMessage_179778575.json").write_text(
         '{"sfw": "", "msg_count": 0}', encoding="utf-8")
 
     d = webadmin.build_sessions(p)
@@ -656,9 +673,9 @@ def test_sessions_filter_stale_umo_and_uid():
     assert umo in umos, d["sessions"]
     assert "Sui_GroupMessage_1" not in umos   # safe 名被还原成冒号形式
     uids = {u["uid"] for u in d["users"]}
-    assert "Banyan_GroupMessage_100000001" not in uids   # 不是合法 uid
+    assert "Banyan_GroupMessage_179778575" not in uids   # 不是合法 uid
     stale = [u["uid"] for u in d["stale_users"]]
-    assert "Banyan_GroupMessage_100000001" in stale       # 列入残留
+    assert "Banyan_GroupMessage_179778575" in stale       # 列入残留
     # 无法反推的目录 → stale_sessions
     bad = p.state.root / "not_a_session_dir"
     bad.mkdir(parents=True, exist_ok=True)
@@ -675,23 +692,23 @@ def test_private_umo_impression_belongs_to_that_person():
     p = _plugin()
     d0 = p.state.root / "_impressions"
     d0.mkdir(parents=True, exist_ok=True)
-    (d0 / "Banyan_FriendMessage_100000001.json").write_text(
+    (d0 / "Banyan_FriendMessage_179778575.json").write_text(
         '{"msg_count": 8}', encoding="utf-8")
-    (d0 / "100000001.json").write_text(
+    (d0 / "179778575.json").write_text(
         '{"sfw": "真印象", "msg_count": 1418, "updated": 1788982269}',
         encoding="utf-8")
 
     d = webadmin.build_sessions(p)
-    assert "Banyan_FriendMessage_100000001" not in {
+    assert "Banyan_FriendMessage_179778575" not in {
         u["uid"] for u in d["stale_users"]}, d["stale_users"]
-    assert "Banyan_FriendMessage_100000001" not in {
+    assert "Banyan_FriendMessage_179778575" not in {
         u["uid"] for u in d["users"]}
-    u = [x for x in d["users"] if x["uid"] == "100000001"]
+    u = [x for x in d["users"] if x["uid"] == "179778575"]
     assert u, d["users"]
     # 两份合并：轮数取大值（同一份数据的副本，不相加）
     assert u[0]["msg_count"] == 1418, u[0]
     assert u[0]["has_impression"] is True
-    assert "100000001" in d["users_with_impression"]
+    assert "179778575" in d["users_with_impression"]
 
 
 def test_prune_stale_removes_data():
@@ -707,16 +724,16 @@ def test_prune_stale_removes_data():
     assert "umo1" in sched.state.sessions
 
     # 垃圾用户印象
-    imp = p.state.root / "_impressions" / "Banyan_FriendMessage_100000001.json"
+    imp = p.state.root / "_impressions" / "Banyan_FriendMessage_179778575.json"
     imp.parent.mkdir(parents=True, exist_ok=True)
     imp.write_text('{"sfw": ""}', encoding="utf-8")
 
     r = webadmin.prune_stale(
-        p, sessions=[umo], users=["Banyan_FriendMessage_100000001"],
+        p, sessions=[umo], users=["Banyan_FriendMessage_179778575"],
         proactive=["umo1", "ready"])
     assert umo in r["sessions"]
     assert "umo1" in r["proactive"] and "ready" in r["proactive"]
-    assert "Banyan_FriendMessage_100000001" in r["users"]
+    assert "Banyan_FriendMessage_179778575" in r["users"]
     # 状态目录没了
     from core.state.store import safe_segment
     assert not (p.state.root / safe_segment(umo)).exists()
@@ -883,14 +900,14 @@ def test_config_schema_and_roundtrip():
     r = webadmin.set_config(p, {
         "enable_tts": True,
         "initial_affection": 500,          # 超出 max=100 → 应被夹紧为 100
-        "privilege_uid": "100000001",
+        "privilege_uid": "179778575",
         "privacy_unknown_key": 123,        # schema 里不存在的键 → 忽略，不报错
     })
     assert "enable_tts" in r["applied"]
     assert "privacy_unknown_key" not in r["applied"]
     assert r["current"]["initial_affection"] == 100
     assert r["current"]["enable_tts"] is True
-    assert r["current"]["privilege_uid"] == "100000001"
+    assert r["current"]["privilege_uid"] == "179778575"
     assert getattr(p, "_sync_called", False) is True   # save 后调用了热同步
     # 保存落盘：Cfg 是纯内存 dict，save_config 不应抛
     # 类型错误 → 应该抛（信封会转 status=error）
@@ -1021,7 +1038,7 @@ def test_session_privileges_webapi():
     assert d["platforms"] == ["Sui"]
     row = d["rows"][0]
     assert row["umo"] == "Sui"
-    assert row["effective"] == ["100000001"]
+    assert row["effective"] == ["179778575"]
     assert row["source"] == "Sui"
 
     # 写：只认第一名（多人时取第一个非空）

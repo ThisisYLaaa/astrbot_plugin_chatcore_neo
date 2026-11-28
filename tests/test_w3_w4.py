@@ -448,7 +448,14 @@ def test_reembed_worker_keeps_unencodable_atoms_and_warns():
     db = root / "memory.db"
     store = MemoryStore(root, db_path=db)
     store.add("u", "编不出来的旧记忆", [1.0, 0.0])
-    store.add("u", "", [])                      # 正文为空：连 embed 都不该调
+    # 正文为空的原子只可能来自**存量脏数据**：`MemoryStore.add()` 现在会拒收
+    # 空文本（记忆拒答清洗引入的契约，见 core/memory/hygiene.py），所以这里
+    # 直接插一条（同时进缓存，否则 `load()` 读不到），验的仍是原来那条不变量
+    # —— 重编码失败不许删记忆。
+    from core.memory.store import MemoryAtom
+    _dirty = MemoryAtom(text="", vec=[], umo="u")
+    store.load("u").append(_dirty)
+    store._insert(_dirty)
     svc = Svc(DeadEmb(db), store, config={"memory_reembed_batch": 8})
     with patch("logging.Logger.warning") as warn:
         asyncio.run(svc._reembed_worker(3))
