@@ -25,7 +25,6 @@
 - [数据目录](#数据目录)
 - [多实例](#多实例)
 - [人格组（跨会话）](#人格组跨会话)
-- [测试](#测试)
 - [从旧版迁移](#从旧版迁移)
 - [版本与更新日志](#版本与更新日志)
 - [许可证与署名](#许可证与署名)
@@ -71,7 +70,7 @@
 - **衰减与取代**：按 kind 衰减；新事实可 supersede 旧记忆并降权
 - **MMR 去冗余**：同一件事只留 1~2 条
 - **阈值门控 + 人格策略**：跨人格共享 / 本命优先 / 严格隔离
-- **离线评测**：`tests/memory_eval.py` 给排序类改动一个 hit@5 / MRR / precision@5 基线
+- **离线评测**：排序类改动可以用合成样例做 hit@5 / MRR / precision@5 基线对比（评测脚本不随仓库发布）
 
 ### 注意力与隐性意图
 
@@ -136,6 +135,14 @@ git clone https://github.com/ThisisYLaaa/astrbot_plugin_chatcore_neo.git
 
 重启 AstrBot，或在 WebUI → 插件管理里「重载」。
 首次启动会自动建好数据目录与 `characters.json`，日志里会打印人格数量、世界观数量与数据根。
+
+### 4. 配套技能（可选，不自动启用）
+
+插件本身只有代码；**人格提示词装配要读 `AstrBot 的 skill 树 `<data>/skills/`**（框架块 `_pfm_framework/` + 各 `func_*` 技能 + `_worlds/` 世界观卡）。
+
+仓库里的 `skills_template/` 提供了这份模板：通用部分（纪律、说话风格、格式、场景、状态标注、私信格式、推进策略、群聊尺度）是完整的，**露骨内容规范（`_pfm_framework/nsfw/*.md`）与剧情导演技能（`func_nsfw_plot`）是空骨架，需要你自己写**。复制方式与清单见 [skills_template/README.md](skills_template/README.md)。
+
+> 不复制也能跑：插件会正常加载，只是装配出来的提示词缺少这些框架块，人格表现会明显跑偏。
 
 ---
 
@@ -323,7 +330,7 @@ astrbot_plugin_chatcore_neo/
 ├── pages/admin/index.html  # 管理页前端（单文件，无构建）
 ├── templates/persona/      # 新建人格用的骨架
 ├── migrations/             # 一次性迁移脚本（默认预演，--apply 才真跑）
-└── tests/                  # 测试套件（纯标准库可跑，也支持 pytest）
+└── skills_template/       # 配套技能与框架规范的可选模板（不自动启用）
 ```
 
 ## 数据目录
@@ -366,57 +373,6 @@ plugin_data/chatcore_neo/
 - **跨实例归组会被拒绝**：拆库之后同一个组键只能落在一个 `memory.db`
 
 ---
-
-## 测试
-
-仓库自带 51 个测试模块（覆盖人格、记忆、图谱、注意力、主动消息、流式分段、管理页、多实例、人格组等）。
-
-### 跑法
-
-```bash
-# 官方跑法：纯标准库运行器，按模块多进程并行（推荐）
-python tests/run_tests.py
-
-# 只跑名字含关键字的模块 / 强制串行排障 / 列出最慢用例
-python tests/run_tests.py persona
-python tests/run_tests.py -j 1
-python tests/run_tests.py --timing
-
-# 也支持 pytest（tests/conftest.py 会把用例自带的「环境不满足」映射成 skip）
-python -m pytest tests -q
-```
-
-### 用例在找什么
-
-- **插件目录自身**：`tests/` 在插件里，所有路径从 `Path(__file__)` 推导
-- **AstrBot 框架**（`backend/app`，用来 import `astrbot.*`）：从插件位置向上找，找不到就
-  逐个盘符探常见安装位置；也可以用环境变量直接指定
-- **真实安装的那份插件数据**（人格库、配置、实例目录）：同上。找不到时**大多数**用例会
-  自己 skip，但**少数用例没有 skip 分支**（它们直接 `personas.all()[0]` 之类），会以
-  `IndexError` / `AssertionError` 的形式失败 —— 裸克隆（没有 `plugin_data/chatcore_neo`）
-  大约 46 条，属于缺数据，不是代码问题
-
-```bash
-# 装在非典型位置 / CI 里只有仓库时，用环境变量指路
-export ASTRBOT_APP=/path/to/AstrBot/backend/app
-export ASTRBOT_DATA=/path/to/AstrBot/data
-export ASTRBOT_LEGACY_DATA=/path/to/legacy/env/data   # 只有"和旧环境对比"的用例需要
-```
-
-> 结论口径：**跑在真实安装上（带人格库）时应当全绿**；只有环境性 skip。
-> 想在脱离安装的裸克隆里跑，先接受上面那批"缺数据失败"。
-> 逐条 skip 原因：`python tests/run_tests.py -v`。
-
-### 离线记忆评测
-
-```bash
-python tests/memory_eval.py           # 报告
-python tests/memory_eval.py --json    # 机器可读，用于前后 diff
-```
-
-评测集 `tests/data/memory_eval.json` **只是一份合成样例**（演示格式）。
-真跑分要换成自己的 case，并用 `--dump-vectors` 导出本机向量快照
-（`tests/data/memory_eval_vecs.json`，已列入 `.gitignore`，不要提交）。
 
 ## 从旧版迁移
 

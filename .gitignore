@@ -36,3 +36,6 @@ Thumbs.db
 *.bak2-*
 *.orig
 *.rej
+
+# 测试套件只在作者本地跑，不随仓库发布
+/tests/
