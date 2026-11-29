@@ -140,7 +140,7 @@ git clone https://github.com/ThisisYLaaa/astrbot_plugin_chatcore_neo.git
 
 插件本身只有代码；**人格提示词装配要读 AstrBot 的 skill 树 `<data>/skills/`**（框架块 `_pfm_framework/` + 各 `func_*` 技能 + `_worlds/` 世界观卡）。
 
-仓库里的 `skills_template/` 提供了**日常（SFW）用的那部分**：纪律、说话风格、格式、场景、状态标注、私信分段格式，复制即可用。**NSFW 相关的规范与技能不随仓库发布，需要你自己写**（清单与文件名见 [skills_template/README.md](skills_template/README.md)）。
+仓库里的 `skills_template/` 提供了**日常（SFW）用的那部分**：纪律、说话风格、格式、场景、状态标注，复制即可用。**NSFW 相关的规范与技能不随仓库发布，需要你自己写**（清单与文件名见 [skills_template/README.md](skills_template/README.md)）。
 
 > 不复制也能跑：插件会正常加载，只是装配出来的提示词缺少这些框架块，人格表现会明显跑偏。只写日常对话的话，SFW 部分够用；要跑成人向内容，得先自己补齐 `_pfm_framework/nsfw/*` 与对应技能。
 

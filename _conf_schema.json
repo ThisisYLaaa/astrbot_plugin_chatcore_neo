@@ -992,7 +992,7 @@
     "enable_streaming": {
         "description": "═══ ⑦ 输出 ═══\n启用流式传输",
         "type": "bool",
-        "hint": "LLM 请求走流式：token 一到就做正则处理（§n、[[at:]]、句尾标点）并切段实时发出，不用等整段生成完。\n开启后**「私聊/群聊分段使用子代理」那一组开关会隐藏**（流式下不使用子代理 —— 文本已经在往外流，等不了 LLM 分段），切分改用 segment_max_len / segment_min_len。\n平台不支持流式（有原生流式除外）时会自动退回整段发送。",
+        "hint": "LLM 请求走流式：token 一到就做正则处理（旧版分段标记、[[at:]]、句尾标点）并切段实时发出，不用等整段生成完。\n开启后**「私聊/群聊分段使用子代理」那一组开关会隐藏**（流式下不使用子代理 —— 文本已经在往外流，等不了 LLM 分段），切分改用 segment_max_len / segment_min_len。\n平台不支持流式（有原生流式除外）时会自动退回整段发送。",
         "default": false
     },
     "stream_send_interval": {

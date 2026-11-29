@@ -17,7 +17,6 @@ $src = "<AstrBot>\data\plugins\astrbot_plugin_chatcore_neo\skills_template"
 $dst = "<AstrBot>\data\skills"
 
 Copy-Item "$src\_pfm_framework" $dst -Recurse -Force      # 框架块（必须）
-Copy-Item "$src\func_private_msg_format" $dst -Recurse    # 可选：私信分段格式
 ```
 
 复制完在管理页「人格诊断」或 `/cc 人格 检查` 里确认框架块已被读到（提示词预览里能看到这些章节）。
@@ -33,7 +32,9 @@ Copy-Item "$src\func_private_msg_format" $dst -Recurse    # 可选：私信分�
 | `_pfm_framework/format/narrative.md`、`narrative_group.md`、`common.md` | 剧情向格式：括号怎么写、群聊剧情、共用 |
 | `_pfm_framework/scene/private.md`、`private_phone.md`、`group.md`、`group_narrative.md` | 私聊 / 私聊电话 / 群聊 / 群聊剧情四种场景 |
 | `_pfm_framework/state/common.md` | 【当前状态】块怎么用 |
-| `func_private_msg_format/SKILL.md` | 私信分段格式（`§n`） |
+
+> 分段由插件自己负责（`core/stream.py` / `core/output.py` 按标点与长度切），**不需要任何分段标记，
+> 也不需要额外的「私信格式」技能**。私信想输出长一点，直接在人格或 `scene/private.md` 里写就行。
 
 ## 没有提供、需要你自己写的
 
