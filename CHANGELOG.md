@@ -1,5 +1,48 @@
 # 更新日志
 
+## v2.4.0 — 2026-12-02
+
+> 本版本对比 `v2.3.0`（含 11 月 29 日仓库整理）合入了多会话分线、人格音色与分段 TTS、病娇执念模式、多人格沙箱隔离、管理页 Fluent UI 改版以及 QQ 自动回复闸门等全部最新能力；仓库仍只发布插件本体与配套 SFW 技能模板（不提供人格库、测试工具与 NSFW 技能）。
+
+### 新增
+
+- **QQ「请勿打扰」自动回复无条件闸门**（`main.py`：`_is_auto_reply_text` / `_block_auto_reply`，同时挂在 `on_any_message` 与 `on_llm_request_gate`）：
+  对方 QQ 状态为「请勿打扰」且启用了自动回复时，协议端回传的消息以 `[自动回复]` 开头。现在在进入流式准备、连发合并、注意力唤醒、主动空闲计时与群流水记录之前无条件拦截并 `stop_event()`（不设配置开关、不放行私聊、也不受 `block_unmatched_command` 影响），彻底避免双方互相触发回复的死循环与上下文污染。
+- **人格独立音色与剧情向分段语音**（新增 `core/persona_voices.py`：`PersonaVoiceStore`；`core/tts.py`：`TTSService._with_voice`；`main.py`：`voice_of` / `_tts_gate` / `_emit_with_tts`；`core/webadmin.py`：`set_persona_voice`）：
+  - 支持在管理页「人格与角色」为每个人格单独绑定 TTS `voice_id`（存 `state/_persona_voices.json`），**未填写音色的人格不发语音**（不用其他音色兜底）；
+  - 通过浅拷贝 provider 实例覆盖 `voice_setting`，避免多会话并发串音；
+  - 剧情向回复按「描写 / 台词」分段发送，台词段语音在下一段描写之前同步发出。
+- **病娇执念模式（`/yandere`）**（`core/persona/render.py`：`prune_intimate_for_yandere` / `load_yandere_body` / `load_yandere_tier_body`；`core/session_params.py`：`RULE_IDS` / `resolve_rules`；`core/assembler.py` / `core/inject.py`；`main.py`：`yandere_command`；配套 SFW 切片 `skills_template/_pfm_framework/yandere.md`）：
+  - 仅对特权用户（Tier 1）生效，普通群友（Tier 2）物理隔离；
+  - 支持 `/yandere [on|开|off|关]` 指令与 WebUI 会话设置开关；开启后自动剪除 `tier.intimate.md` 中的刹车章节，并加载 `yandere.md` 折射滤镜（或优先读取可选的 `tier.yandere.md`）。
+- **多人格同台 `<role>` 沙箱隔离与分角色记忆**（`core/costars.py`、`core/assembler.py`、`core/output.py`：`split_reply_by_speaker` / `format_speaker_transcript`；`core/memory/service.py` / `core/memory/summarizer.py`；`main.py`：`_remember_multi`）：
+  - 主角与副人格分别封装在独立的 `<role>` 沙箱内，各自携带自己的印象与记忆召回，避免单脑同台时记忆串台；
+  - 按 `【角色名】` 拆分同台台词并生成现场记录，各自按第一人称固化进对应 `persona_id` 的长期记忆。
+- **内心独白自动归位**（`core/history_hygiene.py`：`split_inner_thoughts` / `reroute_inner_thoughts`；`main.py`）：
+  将历史消息 `assistant` 正文中夹带的 `（心想：…）` / `（心里想：…）` 等第一人称独白搬入无签名的 `think` 分块（保留第三人称括号描写与带签名思考块），避免内心独白在后续轮次被回灌成台词或既成事实。
+- **人格目录 mtime 增量同步**（`core/persona/service.py`：`sync_one` / `sync_if_stale`；`core/webadmin.py`）：
+  管理页查看或分配人格时按文件 `mtime` 增量检测新增与变更，无需每次全量重载。
+
+### 变更
+
+- **记忆组改为「按人格分线 + 支持跨实例归组」**（`core/groups.py`：`home_instance` / `instances_of` / `memory_instance_of`；`main.py`：`mem_inst_of` / `apply_group_to_session` / `_persona_for`；`core/webadmin.py`）：
+  - 组人格从「强制覆盖」降级为「新成员默认值」，会话自己的 `/persona` 选择优先（新增 `/persona group` 才显式同步全组），副人格降为会话级配置；
+  - `instance` 字段改为「记忆落点（主实例）」，放开跨实例归组与跨实例合并，组内不同实例的会话共用主实例的 `memory.db`。
+- **用户印象改为按「人格 × 用户」隔离存储**（`core/state/store.py`：`impression_keys` / `impression_all_keys`；`core/webadmin.py`）：
+  读取时按三段键 / `人格__用户` / 旧纯 `uid` 依次回落兼容历史数据；管理页人工覆写时同步写回该用户的各份印象文件。
+- **流式传输与 TTS 互斥**（`_conf_schema.json`、`main.py`）：
+  开启 `enable_streaming` 后配置面板自动隐藏 TTS 项，并在保存时确保互斥；普通群友默认好感度 `group_member_initial_affection` 由 `30` 调整为 `45`，同步优化等级 2（普通群友）的友好相处描述（`skills_template/_pfm_framework/core.md`、`core/inject.py`）。
+- **WebUI 管理页升级为 Windows 11 Fluent 风格**（`pages/admin/index.html`）：
+  整合为 7 大工作区（工作台 / 会话中心 / 人格与角色 / 记忆与图谱 / 交互与护栏 / 实例与配置 / 维护与诊断），补齐人格音色编辑、会话 `yandere` 规则开关、跨实例记忆组视图与离线预览支持。
+- **配套技能模板同步**（`skills_template/_pfm_framework/`）：
+  同步更新 `core.md` 并新增 SFW 滤镜 `yandere.md`（共 15 份 SFW 框架块；仍不包含任何人格、测试脚本与 NSFW 技能）。
+
+### 修复
+
+- **连续标点中间断句**（`core/output.py`：`_sentences`；`core/stream.py`：`_positions` / `_eat_punct_run`）：
+  `……`、`！！！！`、`♪♪` 等连续句末标点串不再被逐字符拆开，避免出现只含单个省略号或全标点的碎片消息。
+- **多人格同台记忆缓冲清理误伤**：`MemoryService._consume_pending` 只消费本轮已完成固化的 `persona_id`，不误删同组其他人格的待固化轮次。
+
 ## v2.3.0 — 2026-11-29
 
 > 这一轮的主线是「让 NSFW 这条链路的规则真的落到行为上」，外加一个把模型注意力钉住

@@ -330,6 +330,126 @@ def _is_signed(part: Any) -> bool:
     return isinstance(val, str) and bool(val.strip())
 
 
+def _reasoning_text_key(part: Any) -> str:
+    """思考块里装正文的那个键（think / thinking / reasoning，兜底 text）。"""
+    if isinstance(part, dict):
+        for key in ("think", "thinking", "reasoning", "text"):
+            if isinstance(part.get(key), str):
+                return key
+    return "think"
+
+
+# ---------------------------------------------------------------- 内心思考归位
+#
+# 2026-11-30 用户报：蕾米埃尔会把「（心想：…）」写在**正文**里，于是它作为
+# 普通 text 落进对话记录，下一轮又作为"上一条 assistant 说过的话"回灌 ——
+# 内心独白变成了台词，还会被自己读成既成事实。
+#
+# 处置：**不删**，改成思考块（`{"type":"think"}`）。语义上它与 provider 自己
+# 吐的 reasoning 同类：当轮已生效，下一轮以"思考"身份被读取，
+# 而 `strip_reasoning` 若开着（默认开）会把它从历史里剥掉。
+INNER_THOUGHT_RE = re.compile(
+    r"[（(]\s*(?:心想|心里想|心中想|心道|内心|暗自想|暗暗想|心说)"
+    r"\s*[:：]?\s*([^（）()]*?)\s*[）)]"
+)
+TEXT_PART_TYPES = frozenset({"text", "plain"})
+
+
+def split_inner_thoughts(text: str) -> "tuple[str, list]":
+    """把一段正文里的「（心想：…）」拆出来 → (剩余正文, [思考片段…])。
+
+    只认**第一人称的内心独白标签**（心想/心里想/心道/内心/暗自想…）；
+    第三人称的叙述括号（`（蕾米埃尔靠在床头…）`）是正常描写，必须原样保留 ——
+    那是剧情向的骨架，吃掉它等于把叙事读坏了。
+    """
+    s = str(text or "")
+    if not s:
+        return s, []
+    found: list = []
+
+    def _take(m: "re.Match") -> str:
+        body = (m.group(1) or "").strip()
+        if body:
+            found.append(body)
+        return ""
+
+    out = INNER_THOUGHT_RE.sub(_take, s)
+    if not found:
+        return s, []
+    # 拆完剩下的正文别留一串空括号或双空格
+    out = re.sub(r"[ \t]{2,}", " ", out)
+    return out.strip(), found
+
+
+def reroute_inner_thoughts(contexts: list) -> "tuple[list, int]":
+    """把历史里 assistant 正文中的「（心想：…）」搬进思考块。
+
+    返回 `(新 contexts, 搬走的字符数)`。幂等；**不修改入参**。
+
+    行为：
+    * 只动 `role == "assistant"` 的 `text` 分块；
+    * 搬空的 text 分块整块丢掉（不留一条只有标点的空消息）；
+    * 优先并入**已有的、没签名的** think 分块（保持消息结构）；
+      没有就在最前面插一个（与框架 ThinkPart→TextPart 的顺序一致）；
+      带签名的 think 块不动 —— 那是协议结构，往里塞字会让上游 400。
+    """
+    if not contexts:
+        return contexts, 0
+    moved = 0
+    out: list = []
+    for ctx in contexts:
+        if not isinstance(ctx, dict) or str(ctx.get("role") or "") != "assistant":
+            out.append(ctx)
+            continue
+        content = ctx.get("content")
+        if not isinstance(content, list):
+            out.append(ctx)
+            continue
+        parts: list = []
+        found: list = []
+        changed = False
+        for part in content:
+            if not isinstance(part, dict) or _part_type(part) not in TEXT_PART_TYPES:
+                parts.append(part)
+                continue
+            text = str(part.get("text") or "")
+            new_text, thoughts = split_inner_thoughts(text)
+            if not thoughts:
+                parts.append(part)
+                continue
+            changed = True
+            found.extend(thoughts)
+            moved += sum(len(t) for t in thoughts)
+            if new_text.strip():
+                p = dict(part)
+                p["text"] = new_text
+                parts.append(p)
+            # 正文被搬空：整块丢掉，别留下空 text 分块
+        if not changed:
+            out.append(ctx)
+            continue
+        msg = dict(ctx)
+        if found:
+            payload = "\n".join(found)
+            merged = False
+            for i, part in enumerate(parts):
+                if (isinstance(part, dict)
+                        and _part_type(part) in REASONING_PART_TYPES
+                        and not _is_signed(part)):
+                    key = _reasoning_text_key(part)
+                    q = dict(part)
+                    old = str(q.get(key) or "")
+                    q[key] = (old + "\n" + payload) if old.strip() else payload
+                    parts[i] = q
+                    merged = True
+                    break
+            if not merged:
+                parts.insert(0, {"type": "think", "think": payload})
+        msg["content"] = parts
+        out.append(msg)
+    return out, moved
+
+
 def strip_reasoning(contexts: list, *,
                     part_types: Iterable[str] = REASONING_PART_TYPES,
                     keys: Iterable[str] = REASONING_MESSAGE_KEYS,

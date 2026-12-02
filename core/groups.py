@@ -1,12 +1,14 @@
 # -*- coding: utf-8 -*-
 """人格组（记忆组）。
 
-一个组 = 一个实例下的一组会话 + **一个人格** + 可选副人格。组内：
+一个组 = 一组会话 + **一个人格** + 可选副人格。组内：
 
 * **记忆共享**：记忆按组键存取，组内多个会话共用一份
   （不是复制到每个会话 —— 复制会各自衰减，很快就不一致）。
 * **人格同步**：组内任一会话触发切换人格 / 增删副人格，其余会话一并生效。
 * **不设组的会话**：记忆与人格各自独立（组键就是它自己的 UMO）。
+* **跨实例归组**（2026-11-30 起）：同一个组可以装不同机器人实例的会话，
+  例如 Banyan 的群聊和 Cyrene 的私聊进同一组，共用一份记忆。
 
 数据（`groups.json`）
 --------------------
@@ -16,7 +18,7 @@
         "组名": {
           "persona": "sr_robin_qingge",
           "costars": ["strinova_kanami"],
-          "members": ["BotA:GroupMessage:123", "BotA:FriendMessage:456"],
+          "members": ["BotA:GroupMessage:123", "BotB:FriendMessage:456"],
           "instance": "BotA",
           "updated_at": "2026-10-26T01:00:00"
         }
@@ -26,8 +28,13 @@
 兼容旧格式 `{"groups": {"组名": ["umo", ...]}}`：载入时转成
 `{persona: "", costars: [], members: [...]}`。
 
-一个组只能属于一个实例（拆库后同一个组键只能落在一个 memory.db 里），
-跨实例归组直接拒绝。
+`instance` 的含义（2026-11-30 改）
+----------------------------------
+从「组的唯一归属实例」改成 **记忆落点（主实例）**：一个实例只有一份
+`memory.db`，所以跨实例的组必须挑一个实例的库来落这份共享记忆。
+组第一次归组时确定主实例，之后**不再变**（变了等于把记忆劈成两半）；
+成员里可以有别的实例的会话，它们读写都走主实例那份库
+（`memory_instance_of()` 就是给 `main.mem()` 用的路由器）。
 """
 from __future__ import annotations
 
@@ -136,7 +143,9 @@ class MemoryGroups:
             if not m:
                 return {}
             return {**m, "members": list(m.get("members") or []),
-                    "costars": list(m.get("costars") or [])}
+                    "costars": list(m.get("costars") or []),
+                    "instances": self.instances_of(group),
+                    "home": self.home_instance(group)}
 
     def all_groups(self) -> dict[str, dict]:
         with self._lock:
@@ -145,6 +154,49 @@ class MemoryGroups:
     def persona_of(self, group: str) -> str:
         with self._lock:
             return str((self._groups.get(group) or {}).get("persona") or "")
+
+    # ------------------------------------------------------------ 实例归属
+    def home_instance(self, group: str) -> str:
+        """组的**记忆落点**实例（共享记忆存在哪个实例的库里）。
+
+        声明值优先；没声明时从成员的 UMO 前缀推第一个非空的（老数据兼容）。
+        """
+        with self._lock:
+            meta = self._groups.get(group) or {}
+            inst = str(meta.get("instance") or "").strip()
+            if inst:
+                return inst
+            for u in meta.get("members") or []:
+                head = self.inst_of(u)
+                if head:
+                    return head
+            return ""
+
+    def instances_of(self, group: str) -> list[str]:
+        """组里出现过的实例（按成员 UMO 前缀去重，保持出现顺序）。"""
+        with self._lock:
+            out: list[str] = []
+            for u in (self._groups.get(group) or {}).get("members") or []:
+                head = self.inst_of(u)
+                if head and head not in out:
+                    out.append(head)
+            return out
+
+    def memory_instance_of(self, umo: str) -> str:
+        """这个会话的记忆该落哪个实例：在组里 → 组的主实例；否则空串（用自己）。"""
+        with self._lock:
+            g = self._umo_to_group.get(str(umo or ""))
+            if not g:
+                return ""
+            meta = self._groups.get(g) or {}
+            inst = str(meta.get("instance") or "").strip()
+            if inst:
+                return inst
+            for u in meta.get("members") or []:
+                head = self.inst_of(u)
+                if head:
+                    return head
+            return ""
 
     def costars_of(self, group: str) -> list[str]:
         with self._lock:
@@ -169,11 +221,14 @@ class MemoryGroups:
         return ""
 
     def _assert_group_instance(self, group: str, inst: str) -> None:
-        cur = str((self._groups.get(group) or {}).get("instance") or "")
-        if cur and inst and cur != inst:
-            raise ValueError(
-                f"人格组「{group}」已属于实例 {cur}，不能把 {inst} 的会话并进去"
-                f"（实例拆分后不支持跨实例共享记忆）")
+        """历史守门：**不再拒绝跨实例**（2026-11-30 放开）。
+
+        以前拆库后一个组键只能落在一个 memory.db 里，所以跨实例归组直接拒绝。
+        现在改成「组挑一个主实例当记忆落点」，别的实例的会话照样能进来，
+        读写都走主实例那份库，于是这条限制没必要了。保留方法名是为了
+        `assign_many` 之外的调用点（若有）不至于 AttributeError。
+        """
+        return None
 
     # ------------------------------------------------------------ 写
     def create(self, name: str, persona: str = "", costars: Any = None,
@@ -213,17 +268,12 @@ class MemoryGroups:
             if new in self._groups:                 # 合并
                 tgt = self._groups[new]
                 src = self._groups[old]
-                # 合并前校验实例：跨实例把两组并到一起，会让 A 实例的组人格/
-                # 副人格落到 B 实例的会话上（`apply_group_to_session` 按组直接
-                # 下发，不走 PersonaPool 授权）。本文件的不变式是「一组一实例、
-                # 跨实例直接拒绝」，`assign` 有守门、这里以前漏了。
-                # 实例取「声明值」，没声明时从成员 UMO 前缀推（与 inst_of 同源）。
+                # 跨实例合并现在是允许的（2026-11-30）：两个组并成一个之后
+                # 记忆统一落到目标组的主实例，源组主实例只作为历史留痕。
+                # 人格/副人格仍然直接下发到每个成员，`apply_group_to_session`
+                # 会按成员自己的实例做授权检查，未授权的跳过。
                 si = self._instance_of_meta(src)
                 ti = self._instance_of_meta(tgt)
-                if si and ti and si != ti:
-                    raise ValueError(
-                        f"人格组「{old}」属于实例 {si}，不能并入实例 {ti} 的组"
-                        f"「{new}」（实例拆分后不支持跨实例共享记忆）")
                 self._groups.pop(old)
                 for u in src.get("members") or []:
                     if u not in tgt["members"]:
@@ -256,21 +306,25 @@ class MemoryGroups:
         self.assign_many([umo], group)
 
     def assign_many(self, umos: Iterable[str], group: str) -> list[str]:
-        """把一批会话加入组；返回实际加入的列表。跨实例/空组名抛错。"""
+        """把一批会话加入组；返回实际加入的列表。
+
+        **不同实例的会话可以进同一个组**（2026-11-30 放开）：组的 `instance`
+        是记忆落点，第一次归组时确定，之后不再变；成员里别的实例的会话，
+        记忆读写都路由到主实例那份库（见 `memory_instance_of`）。
+        """
         group = str(group or "").strip()
         if not group:
             raise ValueError("组名不能为空")
         items = [str(u).strip() for u in (umos or []) if str(u).strip()]
         if not items:
             raise ValueError("没有选中任何会话")
-        insts = {self.inst_of(u) for u in items}
-        if len(insts) > 1:
-            raise ValueError(f"一次只能加入同一实例的会话，收到：{', '.join(sorted(insts))}")
-        inst = insts.pop()
+        insts = [self.inst_of(u) for u in items]
+        inst = next((i for i in insts if i), "")
         with self._lock:
-            self._assert_group_instance(group, inst)
             meta = self._ensure_group(group, inst)
-            meta["instance"] = meta.get("instance") or inst
+            # 主实例只认第一次，之后绝不改：改了等于把已有记忆劈成两半
+            if not str(meta.get("instance") or "").strip():
+                meta["instance"] = inst
             for u in items:
                 # 先从别的组摘掉
                 for other, m in self._groups.items():

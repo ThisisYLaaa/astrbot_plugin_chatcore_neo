@@ -72,12 +72,95 @@ _NSFW_FULL: dict[tuple[bool, int], str] = {
 }
 
 
-def load_framework(is_private: bool = False, msg_mode: int = 1) -> str:
-    """按 (会话类型, 发言模式) 查装配表并拼接 slice（与旧实现同序、同缓存）。"""
+_YANDERE_PRUNE_PREFIXES: tuple[str, ...] = (
+    "反例", "读【好感度】", "好感度标注", "温度下限", "距离刻度",
+)
+
+
+def prune_intimate_for_yandere(text: str) -> str:
+    """病娇模式下剪除 `tier.intimate.md` 中的刹车章节（按 H2 标题）。
+
+    跳过以 `_YANDERE_PRUNE_PREFIXES` 开头的 `## ` 子树，保留专属关系定性与说话方式；
+    若剪枝后只剩一级标题（如 airui/nangongyu/qianxia），返回空串，避免注入空壳标题。
+    """
+    src = (text or "").strip()
+    if not src:
+        return ""
+    out: list[str] = []
+    skipping = False
+    for ln in src.splitlines():
+        s = ln.strip()
+        if s.startswith("## "):
+            title = s[3:].strip()
+            skipping = any(title.startswith(p) for p in _YANDERE_PRUNE_PREFIXES)
+            if skipping:
+                continue
+        elif s.startswith("# ") and not s.startswith("## "):
+            skipping = False
+        if not skipping:
+            out.append(ln)
+    joined = "\n".join(out).strip()
+    while "\n\n\n" in joined:
+        joined = joined.replace("\n\n\n", "\n\n")
+    # 剥掉顶级 H1 后若无任何实质正文，不留空壳标题
+    body_lines = [
+        ln.strip() for ln in joined.splitlines()
+        if ln.strip() and not (ln.strip().startswith("# ") and not ln.strip().startswith("## "))
+    ]
+    if not body_lines:
+        return ""
+    return joined
+
+
+def load_yandere_body() -> str:
+    """读取共享病娇折射滤镜切片（每轮现读，改字即生效）。"""
+    return read_text_cached(FRAMEWORK_DIR / "yandere.md")
+
+
+def load_yandere_tier_body(doc: PersonaDoc, tier: str = "intimate") -> str:
+    """病娇模式下的 1c 关系段：优先用可选 `tier.yandere.md`，否则剪枝后接滤镜。"""
+    yp = doc.tier_path("yandere")
+    if yp is not None and yp.exists():
+        custom = read_text_cached(yp)
+        if custom:
+            return custom
+    base = prune_intimate_for_yandere(load_tier_body(doc, tier))
+    filt = load_yandere_body()
+    parts = [p for p in (base, filt) if p and p.strip()]
+    return "\n\n".join(parts)
+
+
+def load_framework(is_private: bool = False, msg_mode: int = 1,
+                   *, yandere: bool = False) -> str:
+    """按 (会话类型, 发言模式) 查装配表并拼接 slice（与旧实现同序、同缓存）。
+
+    `yandere=True`（前提为 Tier 1）时在内存中替换 `core.md` 的等级 1 态度行，
+    并在群聊放宽"15~25 字内收住 / 绝不上演"的短字数限制。
+    """
     slices = _STYLE_TABLE.get((bool(is_private), int(msg_mode)))
     if not slices:
         slices = _STYLE_TABLE[(bool(is_private), 2)]
-    return _read_and_join(slices)
+    text = _read_and_join(slices)
+    if not yandere or not text:
+        return text
+    lines: list[str] = []
+    for ln in text.splitlines():
+        if ln.strip().startswith("- 特权用户（等级 1）："):
+            lines.append(
+                "- 特权用户（等级 1）：你唯一执着占有的人——将日常羁绊极化为"
+                "沉重、近距离凝视与死死锁留的病态执念，绝对独占"
+                "（以原人格口吻表达，严禁发刀、自残或伤害对方）"
+            )
+        else:
+            lines.append(ln)
+    text = "\n".join(lines)
+    if not is_private:
+        text = text.replace("15~25 字内收住", "45 字内收住")
+        text = text.replace(
+            "一句话能交流清楚的事绝不上演",
+            "面对特权用户可简短流露占有欲，对其余群友保持一句话收住",
+        )
+    return text
 
 
 def load_nsfw_body(is_private: bool, msg_mode: int) -> str:
@@ -247,7 +330,8 @@ def strip_stale_boilerplate(text: str) -> str:
 
 def build_l1(doc: PersonaDoc, *, include_framework: bool = True,
              is_private: bool = False, msg_mode: int = 1,
-             exclude_sections: set[str] | None = None) -> str:
+             exclude_sections: set[str] | None = None,
+             yandere: bool = False) -> str:
     """L1 身份段：框架 + 角色设定（SKILL.md 正文）+ 外貌。字节稳定，进 system_prompt。
 
     **不再套外层标题**（`# 通用框架规则` / `# 角色特有设定（x）`）：框架 slice 与
@@ -263,7 +347,8 @@ def build_l1(doc: PersonaDoc, *, include_framework: bool = True,
 
     parts: list[str] = []
     if include_framework:
-        fw = load_framework(is_private=is_private, msg_mode=msg_mode)
+        fw = load_framework(is_private=is_private, msg_mode=msg_mode,
+                            yandere=yandere)
         if fw:
             parts.append(fw)
     if doc.skill_body:

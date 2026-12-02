@@ -179,10 +179,16 @@ class MemoryService:
     # ------------------------------------------------------------ 写入
     def note_turn(self, key: str, user_msg: str, reply: str,
                   *, persona: str = "", uid: str = "",
-                  user_name: str = "") -> int:
+                  user_name: str = "",
+                  personas: list[str] | None = None,
+                  speaker_reply: str = "") -> int:
         """把一轮对话记进待固化缓冲，返回缓冲轮数。
 
         **不落向量、不建图** —— 固化时才做，避免为闲聊里的每句话付费。
+
+        多人同台时可传入 `personas`（本轮参与的激活角色列表）与
+        `speaker_reply`（带真实角色名前缀的现场记录）：同一条记录只存一份，
+        各自凑够窗口时分别按各自第一人称固化进自己的 `persona_id`。
 
         **拒答轮整轮不入缓冲**：固化器只要看到「用户要 X ＋ 我拒绝了」，
         就会把它写成一条"我立的规矩"的记忆（2026-11-20 实测：正是这条
@@ -198,24 +204,41 @@ class MemoryService:
                 self.stats_counters.get("refusal_turn_skipped", 0)) + 1
             return len(self._pending.get(key, []) or [])
         buf = self._pending.setdefault(key, [])
-        buf.append({
+        entry: dict[str, Any] = {
             "ts": time.time(),
             "user": (user_msg or "").strip()[:800],
             "reply": _reply.strip()[:800],
             "uid": str(uid or ""),
             "user_name": str(user_name or ""),
             "persona": str(persona or ""),
-        })
+        }
+        clean_ps = [str(p).strip() for p in (personas or []) if str(p).strip()]
+        if clean_ps:
+            entry["personas"] = list(dict.fromkeys(clean_ps))
+        if speaker_reply and speaker_reply.strip():
+            _sr, _ = scrub_refusal_claims(speaker_reply)
+            if _sr.strip():
+                entry["speaker_reply"] = _sr.strip()[:1200]
+        buf.append(entry)
         self.stats_counters["turns"] += 1
         self._pending_dirty = True
         self._save_pending()
         return len(buf)
 
+    @staticmethod
+    def _turn_matches_persona(turn: dict, persona: str) -> bool:
+        if not persona:
+            return True
+        ps = turn.get("personas")
+        if isinstance(ps, list) and ps:
+            return persona in ps
+        return str(turn.get("persona") or "") == persona
+
     def pending_size(self, key: str, persona: str = "") -> int:
         """某个记忆键里待固化的条数；传 persona 时只数该人格的缓冲。"""
         n = 0
         for t in self._pending.get(key, []):
-            if not persona or str(t.get("persona") or "") == persona:
+            if self._turn_matches_persona(t, persona):
                 n += 1
         return n
 
@@ -226,14 +249,18 @@ class MemoryService:
         turns = max(1, self._int_cfg("memory_consolidate_turns", 10))
         return n >= turns
 
-    def _window_text(self, turns: list[dict]) -> str:
+    def _window_text(self, turns: list[dict], self_name: str = "") -> str:
         lines = []
+        has_multi = any(bool(t.get("speaker_reply")) for t in turns)
+        bot_prefix = f"{self_name}：" if (has_multi and self_name) else "bot："
         for t in turns:
             who = t.get("user_name") or t.get("uid") or "用户"
             if t.get("user"):
                 lines.append(f"{who}：{t['user']}")
-            if t.get("reply"):
-                lines.append(f"bot：{t['reply']}")
+            if t.get("speaker_reply"):
+                lines.append(t["speaker_reply"])
+            elif t.get("reply"):
+                lines.append(f"{bot_prefix}{t['reply']}")
         return "\n".join(lines)
 
     def _participants(self, turns: list[dict]) -> list[dict]:
@@ -256,25 +283,57 @@ class MemoryService:
             out.append(entry)
         return out[:8]
 
+    def _consume_pending(self, key: str, consumed: list[dict],
+                         persona_id: str) -> None:
+        """只移除刚刚被 `persona_id` 固化的轮次，不误删同组其他人格的缓冲。"""
+        all_turns = self._pending.get(key) or []
+        if not all_turns:
+            return
+        done_ids = {id(t) for t in consumed}
+        kept: list[dict] = []
+        for t in all_turns:
+            if id(t) not in done_ids:
+                kept.append(t)
+                continue
+            if not persona_id:
+                continue
+            ps = t.get("personas")
+            if isinstance(ps, list) and ps:
+                rem = [p for p in ps if p != persona_id]
+                if rem:
+                    t["personas"] = rem
+                    kept.append(t)
+        if kept:
+            self._pending[key] = kept
+        else:
+            self._pending.pop(key, None)
+        self._pending_dirty = True
+        self._save_pending()
+
     async def consolidate(self, key: str, *, session_id: str = "",
                           persona_id: str = "",
-                          umo: str = "", persona_desc: str = "") -> dict | None:
+                          umo: str = "", persona_desc: str = "",
+                          self_name: str = "") -> dict | None:
         """把缓冲里的一窗对话固化成一条记忆 + 一拍图谱。
 
         `persona_desc`：角色身份描述，透传给总结代理，
         让记忆以所扮演角色的第一人称落笔；为空则用通用口吻。
+        `self_name`：多人同台时指定「我是记录中的哪个角色名」。
         """
-        turns = self._pending.get(key) or []
-        if not turns:
+        all_turns = self._pending.get(key) or []
+        if not all_turns:
             return None
-        # 缓冲按人格隔离固化：只固化当前 persona 的 turns。人格切换后同一
-        # 记忆组里会混着 A/B 的对话，若整批固化成一条记忆，来源 persona
-        # 只能标成最后一次的人格，召回时的"来源标注"就会失真。
-        # 只有缓冲里**确实带 persona**时才严格隔离；全是旧格式（无 persona）
-        # 数据时不过滤，避免阻断历史数据固化。
-        if persona_id and any(str(t.get("persona") or "") for t in turns):
-            turns = [t for t in turns
-                     if str(t.get("persona") or "") == persona_id]
+        # 缓冲按人格隔离固化：只固化当前 persona 参与的 turns。
+        # 只有缓冲里确实带 persona / personas 时才严格隔离；全是旧格式时不过滤。
+        has_tag = any(
+            bool(str(t.get("persona") or "")) or bool(t.get("personas"))
+            for t in all_turns
+        )
+        if persona_id and has_tag:
+            turns = [t for t in all_turns
+                     if self._turn_matches_persona(t, persona_id)]
+        else:
+            turns = list(all_turns)
         if not turns:
             return None
         if not self.available:
@@ -285,12 +344,15 @@ class MemoryService:
             # 固化前先洗窗口文本：总结器**看不到**拒答，就不会把它写成
             # "我立的规矩"（2026-11-20：正是这条链路把"幼态色图不接"
             # 写成了 importance 0.85 的记忆，之后每轮召回都在加固它）。
-            text = scrub_refusal_claims(self._window_text(turns))[0]
+            text = scrub_refusal_claims(
+                self._window_text(turns, self_name=self_name))[0]
             if not text.strip():
                 return None
-            kw = {}
+            kw: dict[str, Any] = {}
             if persona_desc:
                 kw["persona"] = persona_desc
+            if self_name and any(bool(t.get("speaker_reply")) for t in turns):
+                kw["self_name"] = self_name
             result = await self.summarizer.consolidate(
                 text, self._participants(turns), umo=umo or key, **kw)
             if result.get("degraded"):
@@ -344,17 +406,13 @@ class MemoryService:
             if not doc_text.strip():
                 # 整窗都是拒答声明 → 没有值得留下的东西。缓冲必须清掉，
                 # 否则下一轮还会拿同一段文字去固化（白烧一次总结请求）。
-                self._pending.pop(key, None)
-                self._pending_dirty = True
-                self._save_pending()
+                self._consume_pending(key, turns, persona_id)
                 return None
             atom = self.store.add(key, doc_text, vec, persona=persona_id,
                                   uid="", kind=kind,
                                   importance=meta["importance"], metadata=meta)
             if atom is None:
-                self._pending.pop(key, None)
-                self._pending_dirty = True
-                self._save_pending()
+                self._consume_pending(key, turns, persona_id)
                 return None
 
             memory_id = atom.id and abs(hash(atom.id)) % (10 ** 9) or 0
@@ -385,10 +443,8 @@ class MemoryService:
             except Exception:
                 pass
 
-            # 固化成功才清缓冲
-            self._pending.pop(key, None)
-            self._pending_dirty = True
-            self._save_pending()
+            # 固化成功才清缓冲（仅清理本 persona 已固化的部分）
+            self._consume_pending(key, turns, persona_id)
             self.stats_counters["consolidated"] += 1
             return {"memory_id": memory_id, "summary": summary,
                     "topics": meta["topics"], "facts": len(facts),

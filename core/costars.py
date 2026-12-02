@@ -89,11 +89,15 @@ class CoStarStore:
 # ---------------------------------------------------------------- 渲染
 
 def build_block(main_doc: Any, costar_docs: Iterable[Any] | None, *,
-                msg_mode: int = 1, is_private: bool = True) -> str:
+                msg_mode: int = 1, is_private: bool = True,
+                costar_memories: dict[str, list[str]] | None = None,
+                costar_impressions: dict[str, str] | None = None) -> str:
     """渲染同台动态段正文；无副人格时返回空串（=不注入）。
 
     走 `build_l1(include_framework=False)` + `build_l2()`：只带副人格自身的
     正文/外貌与说话习惯，框架规则不再重复（主装配已注入一份）。
+    每个副人格封装进独立 `<role>` 沙箱区块，附带其专属记忆与用户印象，
+    防止单脑扮演时记忆与印象跨角色串台。
     """
     docs = [d for d in (costar_docs or []) if d is not None]
     if not docs or main_doc is None:
@@ -105,15 +109,32 @@ def build_block(main_doc: Any, costar_docs: Iterable[Any] | None, *,
         f"和额外角色：{'、'.join(names)}。",
         "以下每个角色的设定各自生效；请区分各自的身份、口吻与称呼体系，"
         "不要在同一个角色的话里混入另一个角色。",
+        "**记忆与印象严格隔离**：每个角色只能使用自己 `<role>` 区块内的记忆与印象，"
+        "严禁把主角或其他角色的私密记忆、图谱事实或态度借用到别的角色身上。",
         "多人同台发言格式：**每条消息都以【角色名】开头**标明这句话是谁说的"
         f"（例如【{ex}】），不同角色各说各的、各自独立成条。",
     ])
+    mem_map = costar_memories or {}
+    imp_map = costar_impressions or {}
     parts = [head]
     for d in docs:
         body = R.build_l1(d, include_framework=False,
                           is_private=is_private, msg_mode=msg_mode)
         l2 = R.build_l2(d)
-        seg = "\n\n".join(x for x in (body, l2) if x and x.strip())
+        inner = [x for x in (body, l2) if x and x.strip()]
+        imp = str(imp_map.get(d.id, "") or "").strip()
+        if imp:
+            inner.append(f"### 你对这个用户的印象（仅 {d.display_name} 可见）\n{imp}")
+        mems = [str(m).strip() for m in (mem_map.get(d.id) or []) if str(m).strip()]
+        if mems:
+            inner.append(
+                f"### 相关长期记忆（仅 {d.display_name} 亲历/可见，自然融入即可）\n"
+                + "\n".join(f"- {m}" for m in mems)
+            )
+        seg = "\n\n".join(inner)
         if seg:
-            parts.append(f"## 额外角色：{d.display_name}（{d.id}）\n\n{seg}")
+            parts.append(
+                f'<role name="{d.display_name}" id="{d.id}" type="副人格">\n'
+                f"## 额外角色：{d.display_name}（{d.id}）\n\n{seg}\n</role>"
+            )
     return "\n\n".join(p for p in parts if p and p.strip())

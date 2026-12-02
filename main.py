@@ -40,20 +40,25 @@ from .core.characters import (DEFAULT_CHARACTERS, CharacterMatcher,
                               CharacterStore)
 from .core.costars import CoStarStore
 from .core.costars import build_block as build_costar_block
+from .core.persona_voices import PersonaVoiceStore
 from .core.history_hygiene import (DEFAULT_REFUSAL_PLACEHOLDER,
                                    install_send_side_strip,
                                    quarantine_refusals,
+                                   reroute_inner_thoughts,
                                    set_send_side_strip_enabled,
+                                   split_inner_thoughts,
                                    strip_reasoning,
                                    strip_system_reminders, strip_tool_results)
 from .core.inject import build_marker_block, strip_nsfw_skills
 from .core.memory import build_default as build_memory
-from .core.output import (clean_segments, fix_literal_mentions, is_refusal,
+from .core.output import (clean_segments, fix_literal_mentions,
+                         format_speaker_transcript, is_refusal,
                          is_safety_refusal,
                          normalize_speaker_segments, parse_markers,
-                         strip_refusal_inline,
                          split_narrative, split_raw,
-                         strip_legacy_segment_marks, strip_markers)
+                         split_reply_by_speaker,
+                         strip_legacy_segment_marks, strip_markers,
+                         strip_refusal_inline)
 from .core.proactive import (ProactiveScheduler, load_settings as proactive_settings,
                              synthesize_event)
 from .core.segment_agent import SegmentAgent
@@ -80,6 +85,9 @@ PLUGIN_NAME = "astrbot_plugin_chatcore_neo"
 
 # 当前正在处理的实例 id（UMO 第一段）。由事件入口设置，后台任务显式传参。
 _CUR_INST: ContextVar[str] = ContextVar("ccn_inst", default="")
+# 当前正在处理的会话 umo。记忆组跨实例共享时要靠它把记忆路由到组的主实例
+# （见 `Plugin.mem` / `MemoryGroups.memory_instance_of`）；不是实例维度的。
+_CUR_UMO: ContextVar[str] = ContextVar("ccn_umo", default="")
 
 
 def inst_of_umo(umo: str) -> str:
@@ -229,11 +237,21 @@ INTERRUPTION_TEXTS = ("Output stopped.", "Stop output.")
 
 def _is_interruption_text(text: str) -> bool:
     return (text or "").strip() in INTERRUPTION_TEXTS
+
+
+# QQ 状态为「请勿打扰」且设了自动回复时，收到消息会回发固定前缀的自动回复。
+# 必须无条件拦截，否则双方互相回复会陷入死循环，也会污染群聊流水与空闲计时。
+AUTO_REPLY_PREFIX = "[自动回复]"
+
+
+def _is_auto_reply_text(text: str) -> bool:
+    return (text or "").lstrip().startswith(AUTO_REPLY_PREFIX)
 # 叫醒词（call_prefix）：消息以它开头时**只触发 LLM 回复，不触发指令**。
 # 三处用它：① 闸门见它就放行（它不是"未命中命令的唤醒消息"）
 #           ② 剥词后把 is_at_or_wake_command 置真，让消息走 LLM 链路
 #           ③ 让 `_is_command_result` 认得"这条结果不是命令产生的"
 X_CALL_PREFIX = "_ccn_call_prefix"
+X_COSTARS = "_ccn_costars"
 
 
 def _parse_opts(argv) -> dict:
@@ -321,6 +339,8 @@ class ChatCoreNeoPlugin(Star):
         self.group_journal = GroupJournal(paths.STATE_DIR / "_group_recent.jsonl")
         # 多人格同台：会话级副人格列表（仅剧情模式生效，见 core/costars.py）
         self.costars = CoStarStore()
+        # 人格音色：人格 id → TTS voice_id。**没填就不发语音**（见 core/persona_voices.py）
+        self.persona_voices = PersonaVoiceStore()
         self.assembler = PromptAssembler()
 
         self._intent_last: dict = {}
@@ -554,8 +574,41 @@ class ChatCoreNeoPlugin(Star):
         return default if v is None else v
 
     def mem(self, inst: str = ""):
-        """取某实例的 MemoryService（惰性建、按实例缓存）。"""
-        return self._rt(inst).memory
+        """取 MemoryService（惰性建、按实例缓存）。
+
+        **记忆组跨实例共享的落点在这里**：会话若在某个记忆组里，一律用该组的
+        主实例（`groups.home_instance`）那份库，而不是会话自己实例的库 ——
+        否则 Banyan 群聊 + Cyrene 私聊进同一个组时，各自写各自的 memory.db，
+        "共享"就成了空话。主实例已不存在（实例被删）时退回本实例，不让整个
+        链路因为一个失效的主实例挂掉。
+
+        显式传 `inst` 的（后台任务）按传入值走，不看上下文里的 umo。
+        """
+        if inst:
+            return self._rt(inst).memory
+        home = ""
+        umo = _CUR_UMO.get()
+        if umo:
+            try:
+                home = self.groups.memory_instance_of(umo)
+            except Exception:
+                home = ""
+            if home:
+                try:
+                    live = set(self._inst_store.live_ids())
+                except Exception:
+                    live = set()
+                if live and home not in live:
+                    home = ""
+        return self._rt(home or "").memory
+
+    def mem_inst_of(self, umo: str) -> str:
+        """某会话的记忆该落哪个实例：在组里 → 主实例，否则 → 自己的实例。"""
+        inst = inst_of_umo(str(umo or ""))
+        try:
+            return self.groups.memory_instance_of(str(umo or "")) or inst
+        except Exception:
+            return inst
 
     # ---------------------------------------------------------- 实例运行时
     def _rt(self, inst: str = ""):
@@ -752,15 +805,27 @@ class ChatCoreNeoPlugin(Star):
         return self._rt().char_matcher
 
     def set_inst(self, umo: str) -> str:
-        """把「当前实例」压进 contextvar；返回实例 id。"""
+        """把「当前实例」和「当前会话」压进 contextvar；返回实例 id。
+
+        会话那条也要压：记忆组跨实例时 `mem()` 需要知道 umo 才能把记忆路由到
+        组的主实例，光有实例 id 是推不出来的。
+        """
         i = inst_of_umo(umo)
         if i:
             _CUR_INST.set(i)
+        if umo:
+            _CUR_UMO.set(str(umo))
         return i
 
-    def use_inst(self, inst: str = ""):
-        """临时把上下文切到某实例（WebAPI 用）。返回 token，配 end_inst 复位。"""
-        return _CUR_INST.set(inst or getattr(self, "_default_inst", ""))
+    def use_inst(self, inst: str = "", umo: str = ""):
+        """临时把上下文切到某实例（WebAPI 用）。返回 token，配 end_inst 复位。
+
+        `umo` 可选：传了就连会话一起切（记忆组路由需要）；不传则清空当前
+        umo —— 否则上一条消息的组会把这次 API 调用的记忆路由带歪。
+        """
+        token = _CUR_INST.set(inst or getattr(self, "_default_inst", ""))
+        _CUR_UMO.set(str(umo or ""))
+        return token
 
     def end_inst(self, token) -> None:
         try:
@@ -845,30 +910,35 @@ class ChatCoreNeoPlugin(Star):
         return eff_mode == MODE_NARRATIVE
 
     def _costars_for(self, umo: str) -> list[str]:
-        """该会话生效的副人格列表：人格组优先，否则用会话自己的。"""
+        """该会话生效的副人格：**会话自己的优先**，没有才吃组里的默认值。
+
+        2026-11-30 起副人格和人格一样降级为会话级 —— 否则「人格能各玩各的、
+        同台角色还得全组统一」，逻辑上自相矛盾。
+        """
+        try:
+            own = list(self.costars.cast_of(umo) or [])
+        except Exception:
+            own = []
+        if own:
+            return own
         try:
             if self.groups.in_group(umo):
                 return self.groups.costars_of(self.groups.group_of(umo))
         except Exception:
             pass
-        return self.costars.cast_of(umo)
+        return own
 
     def _set_costars(self, umo: str, pids) -> list[str]:
-        """写入副人格；会话在人格组里时改的是**整组**（并同步到每个成员）。"""
+        """写入副人格。**只写本会话**（2026-11-30 起不再是整组同步）。
+
+        组里的副人格留作「新成员种子」（见 `apply_group_to_session`），
+        老会话想统一成组里那套，去「记忆组」页点一下保存副人格即可。
+        """
         clean: list[str] = []
         for p in (pids or []):
             s = str(p).strip()
             if s and s not in clean:
                 clean.append(s)
-        try:
-            if self.groups.in_group(umo):
-                gname = self.groups.group_of(umo)
-                self.groups.set_costars(gname, clean)
-                for u in self.groups.members(gname):
-                    self.costars.set(u, clean)
-                return clean
-        except Exception as e:
-            logger.warning(f"[chatcore_neo] 同步人格组副人格失败: {e!r}")
         return self.costars.set(umo, clean)
 
     def _platform_client(self, inst: str):
@@ -1299,10 +1369,11 @@ class ChatCoreNeoPlugin(Star):
 
     def apply_group_to_session(self, umo: str, *,
                                sync_context: bool = True) -> None:
-        """把会话加入组之后立刻对齐：人格 + 副人格 + 群名片 + 切换提醒。
+        """把会话加入组之后**补种子**：没有自己的人格/副人格时才吃组里的默认值。
 
-        与 `/persona` 命令走同一条应用链（`_apply_persona_switch` 缺事件时
-        的等价实现），否则会出现"人格换了、群名片还是旧的"。
+        2026-11-30 改口径：组人格从「覆盖」降为「默认值」。这里必须**只看**
+        会话有没有自己的选择 —— 老实现无条件 `set(umo, 组人格)`，于是每次
+        改组人格都会把全组会话的个人选择抹平（11-22 事故的另一半）。
         """
         try:
             if not self.groups.in_group(umo):
@@ -1319,7 +1390,8 @@ class ChatCoreNeoPlugin(Star):
                     f"[chatcore_neo] 组「{gname}」的人格 {doc.id!r} 未授权给实例 "
                     f"{inst_of_umo(umo)}，已跳过应用（不改名片、不写切换提醒）")
                 doc = None
-            if doc is not None:
+            own_pid = str(self._session_persona.get(umo) or "").strip()
+            if doc is not None and not own_pid:
                 cur = self._persona_for(umo)
                 self._session_persona.set(umo, doc.id)
                 if cur is None or cur.id != doc.id:
@@ -1332,11 +1404,17 @@ class ChatCoreNeoPlugin(Star):
                     self._spawn(self._set_group_card(umo, doc))
                 if sync_context:
                     self._sync_session_persona_context_bg(umo, new_pid=doc.id)
-            # 副人格同理：`_costar_docs` 读取时会过滤未授权的，
-            # 这里只把「本实例真正可用」的那些写进去，避免存储里留下脏 id。
-            costars = [p for p in (self.groups.costars_of(gname) or [])
-                       if self._persona_ok(umo, self.personas.get(p))]
-            self.costars.set(umo, costars)
+            # 副人格同理：只给**还没有自己那套**的会话补种子；
+            # 读取时 `_costar_docs` 会再过滤一次未授权的，避免存脏 id。
+            try:
+                own_cast = list(self.costars.cast_of(umo) or [])
+            except Exception:
+                own_cast = []
+            if not own_cast:
+                costars = [p for p in (self.groups.costars_of(gname) or [])
+                           if self._persona_ok(umo, self.personas.get(p))]
+                if costars:
+                    self.costars.set(umo, costars)
         except Exception as e:
             logger.warning(f"[chatcore_neo] 应用人格组失败: {e!r}")
 
@@ -1353,16 +1431,22 @@ class ChatCoreNeoPlugin(Star):
         return out
 
     def _costar_block(self, umo: str, main_doc: PersonaDoc | None, *,
-                      is_private: bool, msg_mode: int) -> str:
+                      is_private: bool, msg_mode: int,
+                      docs: list[PersonaDoc] | None = None,
+                      costar_memories: dict[str, list[str]] | None = None,
+                      costar_impressions: dict[str, str] | None = None) -> str:
         """本轮要注入的同台块（temp 动态段）；不满足条件返回空串。"""
         if not self._costar_on():
             return ""
-        docs = self._costar_docs(umo, main_doc)
+        if docs is None:
+            docs = self._costar_docs(umo, main_doc)
         if not docs or main_doc is None:
             return ""
         try:
-            return build_costar_block(main_doc, docs, msg_mode=msg_mode,
-                                      is_private=is_private)
+            return build_costar_block(
+                main_doc, docs, msg_mode=msg_mode, is_private=is_private,
+                costar_memories=costar_memories,
+                costar_impressions=costar_impressions)
         except Exception as e:
             logger.warning(f"[chatcore_neo] 同台装配失败: {e!r}")
             return ""
@@ -1643,15 +1727,12 @@ class ChatCoreNeoPlugin(Star):
                 return False
             return pool is None or not inst or pool.is_available(inst, pid)
 
-        gname = ""
-        try:
-            if self.groups.in_group(umo):
-                gname = self.groups.group_of(umo)
-                gpid = self.groups.persona_of(gname)
-                if _ok(gpid):
-                    return self.personas.get(gpid)
-        except Exception:
-            gname = ""
+        # ① 会话自己的选择**优先**（2026-11-30 改口径）。
+        #    改之前是"组人格压着会话覆盖"，于是记忆组内根本没有"单会话人格"
+        #    这个概念，一次切换就把全组 13 个会话一起换掉（11-22 事故）。
+        #    现在组人格降级为「新成员的默认值」，会话自己的选择说了算 ——
+        #    记忆仍然按人格分桶（atoms.persona + 严格隔离），所以同组里
+        #    不同会话可以各是各的人格、各读各的记忆。
         sid = self._session_persona.get(umo)
         if _ok(sid):
             return self.personas.get(sid)
@@ -1659,6 +1740,15 @@ class ChatCoreNeoPlugin(Star):
             logger.warning(
                 f"[chatcore_neo] 会话 {umo} 记录的人格 {sid!r} 在实例 {inst} "
                 f"未授权，按回退链处理")
+        # ② 组人格（默认值）——会话没选过人格时才轮到它
+        try:
+            if self.groups.in_group(umo):
+                gname = self.groups.group_of(umo)
+                gpid = self.groups.persona_of(gname)
+                if _ok(gpid):
+                    return self.personas.get(gpid)
+        except Exception:
+            pass
         # 兜底①：状态目录里**记着这个会话用过哪个人格** —— 比笼统回退到
         # "第一个人格"准得多。旧实现直接 `personas.all()[0]`，导致
         # `_session_persona.json` 里缺条目的会话全部读到别人格的状态
@@ -1686,6 +1776,141 @@ class ChatCoreNeoPlugin(Star):
                 return picked
         docs = self.personas.all()
         return docs[0] if docs else None
+
+    def voice_of(self, umo: str, doc: PersonaDoc | None = None) -> str:
+        """当前会话生效人格的 TTS 音色；没配过（或拿不到人格）返回空串。
+
+        空串的语义是**不发语音**（用户 2026-11-30 明确要求：人格没填音色就
+        别出声，不要拿别人的音色兜底）。调用方据此决定要不要合成。
+        """
+        try:
+            d = doc if doc is not None else self._persona_for(umo)
+            pid = str(getattr(d, "id", "") or "")
+            if not pid:
+                return ""
+            return self.persona_voices.get(pid)
+        except Exception:
+            return ""
+
+    # ---------------------------------------------------------- TTS 闸门与发送
+    def _tts_for(self, umo: str):
+        """取该会话所属实例的 TTS 对象。
+
+        不直接用 `self.tts`（走 contextvar）：输出阶段不一定还在同一条任务链上，
+        实例漂了就会读到别人格的开关。
+        """
+        try:
+            return self._rt(inst_of_umo(umo)).tts
+        except Exception:
+            return self.tts
+
+    def _tts_gate(self, umo: str, *, is_private: bool,
+                  doc: PersonaDoc | None = None) -> tuple[bool, str, str]:
+        """能不能发语音 → `(ok, voice_id, 跳过原因)`。原因只用于日志。"""
+        try:
+            t = self._tts_for(umo)
+            if not t.enabled:
+                return False, "", "该实例未开启 TTS"
+            if t.only_private and not is_private:
+                return False, "", "tts_only_private：仅私聊发语音"
+            voice = self.voice_of(umo, doc)
+            if not voice:
+                return False, "", "当前人格没有配 TTS 音色（人格页「TTS 音色」留空）"
+            return True, voice, ""
+        except Exception as e:
+            return False, "", f"TTS 判定异常: {e!r}"
+
+    @staticmethod
+    def _is_scene_desc(seg: str) -> bool:
+        """这一段是不是「括号描写」——剧情向里只有台词才配音。
+
+        与 `core/output.py:split_narrative` 同源规则：括号块自成一段，
+        所以段首是 `（`/`(` 的就是描写。
+        """
+        s = str(seg or "").lstrip()
+        return bool(s) and s[0] in "（("
+
+    async def _send_voice(self, event: AstrMessageEvent, tts: Any,
+                          voice: str, text: str, umo: str) -> None:
+        """合成并发送一条语音；失败只记日志，绝不影响已经发出去的文字。"""
+        from astrbot.core.message.message_event_result import MessageChain
+        t = (text or "").strip()
+        if not t:
+            return
+        limit = int(getattr(tts, "max_chars", 200) or 200)
+        if len(t) > limit:
+            # 段级文本超长就截断合成（旧实现是整条跳过，用户以为"语音坏了"）
+            logger.info(f"[chatcore_neo] TTS 文本超长截断 {len(t)}→{limit} 字"
+                        f"　umo={umo!r}")
+            t = t[:limit]
+        try:
+            rec = await tts.synthesize(t, voice_id=voice)
+        except Exception as e:
+            logger.warning(f"[chatcore_neo] TTS 合成异常（保持纯文字）: {e!r}"
+                           f"　voice={voice!r} umo={umo!r}")
+            return
+        if rec is None:
+            logger.warning(
+                f"[chatcore_neo] TTS 合成失败（保持纯文字）"
+                f"　voice={voice!r} reason={getattr(tts, 'stats', {}).get('last_error', '')!r}"
+                f"　umo={umo!r}")
+            return
+        try:
+            await event.send(MessageChain([rec]))
+            logger.info(f"[chatcore_neo] TTS 已发送 {len(t)} 字 voice={voice!r}"
+                        f"　umo={umo!r}")
+        except Exception as e:
+            logger.warning(f"[chatcore_neo] TTS 音频发送失败: {e!r}　umo={umo!r}")
+
+    async def _emit_with_tts(self, event: AstrMessageEvent, res: Any) -> bool:
+        """按「描写/台词」逐段发送，台词段紧跟自己的语音。返回是否接管了发送。
+
+        剧情向（mode=1）：段序天然是 描写 → 台词 → 描写 → 台词…
+        每发完一段台词就 await 合成、await 发送，**发完才回到循环**
+        —— 这就是"下一段描写之前，上一段语音已经发出"的保证。
+        纯信息模式：文字段照常逐段发完，最后整条合成一条语音。
+        没有语音可发时（开关关/仅私聊/人格没音色）返回 False，把发送交回框架。
+        """
+        from astrbot.api.message_components import Plain
+        from astrbot.core.message.message_event_result import MessageChain
+        umo = event.unified_msg_origin
+        is_private = event.is_private_chat()
+        ok, voice, reason = self._tts_gate(umo, is_private=is_private)
+        if not ok:
+            logger.debug(f"[chatcore_neo] TTS 跳过：{reason}　umo={umo!r}")
+            return False
+        tts = self._tts_for(umo)
+        try:
+            mode, _nsfw = self._resolve_session_params(umo, is_private)
+        except Exception:
+            mode = MODE_NARRATIVE if is_private else MODE_PLAIN
+        narrative = (mode == MODE_NARRATIVE)
+        head = [c for c in (res.chain or []) if not isinstance(c, Plain)]
+        segs = [str(getattr(c, "text", "") or "")
+                for c in (res.chain or []) if isinstance(c, Plain)]
+        segs = [s for s in segs if s.strip()]
+        if not segs:
+            return False
+        logger.info(
+            f"[chatcore_neo] TTS 分段发送 模式={'剧情向' if narrative else '纯信息'} "
+            f"段数={len(segs)} voice={voice!r} umo={umo!r}")
+        try:
+            for i, s in enumerate(segs):
+                comps = list(head) if i == 0 else []
+                comps.append(Plain(s))
+                await event.send(MessageChain(comps))
+                if narrative and not self._is_scene_desc(s):
+                    await self._send_voice(event, tts, voice, s, umo)
+            if not narrative:
+                await self._send_voice(event, tts, voice, "".join(segs), umo)
+        except Exception as e:
+            # 半路出错也要把链清空，否则框架会把整条再发一遍（重复消息）
+            logger.warning(f"[chatcore_neo] TTS 分段发送中断（改为纯文字兜底）: {e!r}"
+                           f"　umo={umo!r}")
+            res.chain = []
+            return True
+        res.chain = []
+        return True
 
     # ------------------------------------------------------------------ 昵称/群名
     def _note_identity(self, event: AstrMessageEvent) -> None:
@@ -1735,21 +1960,37 @@ class ChatCoreNeoPlugin(Star):
             return ""
 
     def _impression_uid(self, event: AstrMessageEvent, uid: str,
-                        umo: str) -> str:
-        """印象的存储键：**一律落到具体用户身上**。
+                        umo: str, *, persona_id: str = "") -> str:
+        """印象的存储键：**记忆组/会话 × 人格 × 用户**（`{mem_key}__{pid}__{uid}`）。
 
-        群聊的 `uid` 就是发送者；私聊的 `uid` 是空串（状态按会话级存），
-        旧写法 `uid or umo` 于是把私聊印象写成了
-        `_impressions/Banyan_FriendMessage_179778575.json` —— 既在管理页被
-        当成"把 umo 当 uid"的垃圾文件，又让老插件留下的
-        `_impressions/179778575.json`（真印象）永远读不到。
-        私聊里发送者就是对方，用 sender_id 作键才是对的
-        （`/impression` 命令早就是 `sender_id or umo`，两边从此一致）。
+        1. 私聊 uid 为空时用 `sender_id` 作基础键，退无可退才用 `umo`；
+        2. 纳入 `mem_key = groups.group_of(umo)`，使记忆、图谱、印象统一遵循
+           「隶属会话 → 入记忆组共享 → 人格严格隔离」；
+        3. 拿不到人格（如极简测试桩）时退回 `base`，不阻断读写。
         """
         if uid:
-            return uid
-        sid = self._sender_id(event)
-        return sid or umo
+            base = uid
+        else:
+            sid = self._sender_id(event)
+            base = sid or umo
+        pid = str(persona_id or "").strip()
+        if not pid and umo:
+            try:
+                doc = self._persona_for(umo)
+                pid = str(getattr(doc, "id", "") or "")
+            except Exception:
+                pid = ""
+        if not (pid and base):
+            return base
+        scope = ""
+        if umo:
+            try:
+                g = getattr(self, "groups", None)
+                raw_scope = g.group_of(umo) if g is not None else umo
+                scope = safe_segment(str(raw_scope or ""))
+            except Exception:
+                scope = safe_segment(umo)
+        return f"{scope}__{pid}__{base}" if scope else f"{pid}__{base}"
 
     def _seed_names_from_templates(self) -> int:
         """用会话模板里存过的 `sender.nickname` 补齐还没见过的昵称。
@@ -1870,6 +2111,14 @@ class ChatCoreNeoPlugin(Star):
         # 实例绑定：本事件后续所有 _cfg / memory 调用都按这个实例走
         try:
             self.set_inst(str(event.unified_msg_origin or ""))
+        except Exception:
+            pass
+        # 无条件排除 QQ「请勿打扰」自动回复（`[自动回复]...`）：
+        # 必须在流式准备 / 模板 / 连发合并 / 注意力 / 主动空闲计时 / 群流水之前拦掉，
+        # 避免回声死循环与上下文污染。
+        try:
+            if self._block_auto_reply(event):
+                return
         except Exception:
             pass
         # 流式传输必须**在 LLM 请求之前**就位：框架在 AgentRequestSubStage
@@ -2016,6 +2265,12 @@ class ChatCoreNeoPlugin(Star):
                     return
         except Exception:
             pass
+        # 无条件排除 `[自动回复]` 开头消息（不受 `block_unmatched_command` 开关和私聊放行影响）
+        try:
+            if self._block_auto_reply(event):
+                return
+        except Exception:
+            pass
         if not bool(self._cfg("block_unmatched_command", True)):
             return
         if compat.should_skip_side_effects(event):
@@ -2067,6 +2322,37 @@ class ChatCoreNeoPlugin(Star):
             event.stop_event()
         except Exception as e:
             logger.debug(f"[chatcore_neo] 命令闸门异常（放行）: {e!r}")
+
+    def _block_auto_reply(self, event: AstrMessageEvent) -> bool:
+        """无条件拦截以 `[自动回复]` 开头的消息（QQ 请勿打扰自动回复）。
+
+        不设配置开关、不放行私聊，也不受 `block_unmatched_command` 影响；
+        仅在当前实例插件整体禁用（`enabled=False`）时让出控制权。
+        """
+        if not self._cfg("enabled", True):
+            return False
+        if compat.should_skip_side_effects(event):
+            return False
+        raw = getattr(event, "message_str", None)
+        if not str(raw or "").strip():
+            msg_obj = getattr(event, "message_obj", None)
+            raw = getattr(msg_obj, "message_str", None) if msg_obj is not None else ""
+        text = str(raw or "")
+        if not _is_auto_reply_text(text):
+            return False
+        logger.info(
+            "[chatcore_neo] 闸门拦截：自动回复消息"
+            f"　umo={getattr(event, 'unified_msg_origin', '')!r}"
+            f"　文本={text[:40]!r}"
+        )
+        try:
+            stats = getattr(self, "_stats", None)
+            if isinstance(stats, dict):
+                stats["blocked_llm"] = stats.get("blocked_llm", 0) + 1
+        except Exception:
+            pass
+        event.stop_event()
+        return True
 
     # ------------------------------------------------------ 管道耗时探针
     @filter.event_message_type(filter.EventMessageType.ALL, priority=1000)
@@ -2152,8 +2438,10 @@ class ChatCoreNeoPlugin(Star):
                 return
             is_private = event.is_private_chat()
             msg_mode = int(self._cfg("private_msg_mode", 1) or 1)
-            # 会话级发言参数：显式覆盖 > 按会话类型默认（私聊=全局mdot模式/开NSFW，群聊=纯信息/关NSFW）
-            eff_mode, eff_nsfw = self._resolve_session_params(umo, is_private)
+            # 会话级发言参数：显式覆盖 > 按会话类型默认（私聊=全局模式/开NSFW，群聊=纯信息/关NSFW）
+            eff_mode, eff_rules = self._resolve_session_rules(umo, is_private)
+            eff_nsfw = "nsfw" in eff_rules
+            eff_yandere = "yandere" in eff_rules
             # 合成事件（主动消息/戳一戳回应）是 bot 自己发起的：不主动开车，
             # 强制关闭 NSFW；发言格式仍跟会话走（剧情向/纯信息）。
             # **例外见 `_nsfw_suppressed`**：persona_switch 的重入是"用户对话的
@@ -2239,6 +2527,22 @@ class ChatCoreNeoPlugin(Star):
             #
             # 破甲目的不变：模型上一轮"这段是未成年向、必须拒"的思考不会
             # 再以 reasoning_content 回灌下一轮（grok-4.7 实测 5 连拒的那个）。
+            # ②.6 历史里「（心想：…）」归位到思考块（2026-11-30）。
+            #      已经落库的旧记录里，内心独白是**普通 text**；后面若开着
+            #      strip_history_reasoning，新搬成的 think 分块会在 provider
+            #      收尾时被剥掉（→ 干脆不出现）；没开则作为思考被模型读到、
+            #      而不是被当成"我说过的台词"。放在剥离之前，两条路径都覆盖。
+            try:
+                req.contexts, _moved = reroute_inner_thoughts(req.contexts or [])
+                if _moved:
+                    self._stats["inner_thoughts_rerouted"] = (
+                        int(self._stats.get("inner_thoughts_rerouted", 0)) + 1)
+                    logger.info(
+                        f"[chatcore_neo] 历史内心思考已归位 {_moved} 字"
+                        f"（正文→reasoning）　umo={umo!r}")
+            except Exception as e:
+                logger.debug(f"[chatcore_neo] 历史内心思考归位失败: {e!r}")
+
             if bool(self._cfg("strip_history_reasoning", True)):
                 set_send_side_strip_enabled(True)
                 if not self._ensure_send_side_strip():
@@ -2294,29 +2598,64 @@ class ChatCoreNeoPlugin(Star):
             except Exception:
                 pass
 
+            # 多人格同台列表提前解析：同台时用 asyncio.gather 并发召回全员记忆
+            # （共用 embed_dedup 的同一次向量化，只发 1 次 embedding 请求）
+            costar_docs: list[PersonaDoc] = []
+            if eff_mode == MODE_NARRATIVE and self._costar_on():
+                costar_docs = self._costar_docs(umo, doc)
+            event.set_extra(X_COSTARS, [d.id for d in costar_docs])
+
             # 记忆召回（embedding 不可用时返回空列表，不抛异常）
             memories: list[str] = []
+            costar_memories: dict[str, list[str]] = {}
             mem_key = self.groups.group_of(umo)
             if self.memory.available:
                 _q = event.message_str or ""
+                _policy = int(self._cfg("memory_persona_policy", 0) or 0)
+                _labels = self._persona_labels()
+                _co_topk = max(1, int(self._cfg("costar_memory_top_k", 3) or 3))
                 logger.info(
                     f"[chatcore_neo] 记忆召回·请求 umo={umo!r} key={mem_key!r} "
-                    f"persona={doc.id!r} uid={mem_uid!r} 查询={_q[:50]!r}")
+                    f"persona={doc.id!r} costars={[d.id for d in costar_docs]!r} "
+                    f"uid={mem_uid!r} 查询={_q[:50]!r}")
                 _t0 = time.time()
-                try:
-                    memories = await self.memory.recall_texts(
-                        mem_key, _q, persona=doc.id, uid=mem_uid,
-                        persona_labels=self._persona_labels(),
-                        policy=int(self._cfg("memory_persona_policy", 0) or 0))
-                    _ms = (time.time() - _t0) * 1000
-                    logger.info(
-                        f"[chatcore_neo] 记忆召回·结果 命中 {len(memories)} 条 "
-                        f"耗时 {_ms:.0f}ms"
-                        + (f" 首条={memories[0][:60]!r}" if memories else "（无命中）"))
-                except Exception as e:
-                    logger.warning(
-                        f"[chatcore_neo] 记忆召回·失败 umo={umo!r} key={mem_key!r} "
-                        f"耗时 {(time.time()-_t0)*1000:.0f}ms 错误={e!r}")
+
+                async def _recall_one(target_pid: str, top_k: int | None = None) -> list[str]:
+                    try:
+                        return await self.memory.recall_texts(
+                            mem_key, _q, persona=target_pid, uid=mem_uid,
+                            top_k=top_k, persona_labels=_labels, policy=_policy)
+                    except Exception as _re:
+                        logger.warning(
+                            f"[chatcore_neo] 记忆召回·失败 umo={umo!r} "
+                            f"persona={target_pid!r} 错误={_re!r}")
+                        return []
+
+                if costar_docs:
+                    _rec_res = await asyncio.gather(
+                        _recall_one(doc.id, None),
+                        *(_recall_one(cd.id, _co_topk) for cd in costar_docs),
+                    )
+                    memories = _rec_res[0]
+                    for cd, _cm in zip(costar_docs, _rec_res[1:]):
+                        costar_memories[cd.id] = _cm
+                else:
+                    try:
+                        memories = await self.memory.recall_texts(
+                            mem_key, _q, persona=doc.id, uid=mem_uid,
+                            persona_labels=_labels, policy=_policy)
+                    except Exception as e:
+                        logger.warning(
+                            f"[chatcore_neo] 记忆召回·失败 umo={umo!r} key={mem_key!r} "
+                            f"耗时 {(time.time()-_t0)*1000:.0f}ms 错误={e!r}")
+
+                _ms = (time.time() - _t0) * 1000
+                logger.info(
+                    f"[chatcore_neo] 记忆召回·结果 主命中 {len(memories)} 条 "
+                    + (f"副命中 { {k: len(v) for k, v in costar_memories.items()} } "
+                       if costar_memories else "")
+                    + f"耗时 {_ms:.0f}ms"
+                    + (f" 首条={memories[0][:60]!r}" if memories else "（无命中）"))
             else:
                 logger.info(
                     f"[chatcore_neo] 记忆召回·跳过（embedding 不可用）umo={umo!r} "
@@ -2356,7 +2695,8 @@ class ChatCoreNeoPlugin(Star):
                     logger.debug(f"[chatcore_neo] 标记协议段生成失败: {e!r}")
 
             # ④ 装配
-            imp_uid = self._impression_uid(event, uid, umo)
+            _nsfw_imp = bool(self._cfg("enable_nsfw_impression", True))
+            imp_uid = self._impression_uid(event, uid, umo, persona_id=doc.id)
             event.set_extra(X_IMP_UID, imp_uid)
             # 人格切换提醒：一次性消费，注入动态段的"系统通知"。
             # `/persona` 是真实指令（非合成事件）才会写入这个槽，所以
@@ -2365,17 +2705,25 @@ class ChatCoreNeoPlugin(Star):
             _identity_ok = self._identity_block_ok(event)
             # 多人格同台：**仅剧情模式**下注入；否则静默（配置保留，切回即恢复）。
             costar_block = ""
-            if eff_mode == MODE_NARRATIVE:
+            if eff_mode == MODE_NARRATIVE and costar_docs:
+                costar_impressions = {
+                    cd.id: self.state.impression_text(
+                        self._impression_uid(event, uid, umo, persona_id=cd.id),
+                        nsfw=_nsfw_imp)
+                    for cd in costar_docs
+                }
                 costar_block = self._costar_block(
-                    umo, doc, is_private=is_private, msg_mode=eff_mode)
+                    umo, doc, is_private=is_private, msg_mode=eff_mode,
+                    docs=costar_docs,
+                    costar_memories=costar_memories,
+                    costar_impressions=costar_impressions)
             inp = AssemblyInput(
                 doc=doc, state=st, tier=tier, is_private=is_private,
                 msg_mode=eff_mode, uid=uid,
                 user_name=_uname,
                 marker_block=marker_block,
                 user_msg=msg,
-                impression=self.state.impression_text(
-                    imp_uid, nsfw=bool(self._cfg("enable_nsfw_impression", True))),
+                impression=self.state.impression_text(imp_uid, nsfw=_nsfw_imp),
                 memories=memories,
                 quote_block=quote_block,
                 merge_notice=merge_notice,
@@ -2391,6 +2739,7 @@ class ChatCoreNeoPlugin(Star):
                 characters=self._character_block(msg, doc),
                 costars=costar_block,
                 notices=[_switch_notice] if _switch_notice else [],
+                yandere=eff_yandere,
             )
             result = self.assembler.build(inp)
 
@@ -2695,6 +3044,29 @@ class ChatCoreNeoPlugin(Star):
             #    必须早于 st.update / append_assistant —— 否则"我拒了"这条原文
             #    会先落进状态日志与历史，成为下一轮最强的自我锚点。
             await self._ageguard_maybe_retry(event, resp, umo=umo, pid=pid, st=st)
+            # ⓪.5 内心思考归位（2026-11-30 用户报）：
+            #     人格会把「（心想：…）」写进**正文**，于是它作为普通台词落进
+            #     对话记录、下一轮又被自己读成"我说过的话"。这里把它从正文里
+            #     摘出来塞回 reasoning_content —— 对外是"思考"，不是台词。
+            #     必须早于 st.update / append_assistant / note_turn，否则脏文本
+            #     会先进状态日志与记忆。
+            try:
+                _clean, _inner = split_inner_thoughts(resp.completion_text or "")
+                if _inner:
+                    resp.completion_text = _clean
+                    _payload = "\n".join(_inner)
+                    _base = str(getattr(resp, "reasoning_content", "") or "")
+                    try:
+                        resp.reasoning_content = (
+                            (_base + "\n" + _payload) if _base.strip() else _payload)
+                    except Exception:
+                        # 少数 provider 的 LLMResponse 可能不让写这个字段
+                        pass
+                    logger.info(
+                        f"[chatcore_neo] 内心思考已移出正文 {len(_payload)} 字"
+                        f"（归入 reasoning）　umo={umo!r} persona={pid!r}")
+            except Exception as e:
+                logger.debug(f"[chatcore_neo] 内心思考归位失败: {e!r}")
             # 诊断：流式实际收到的字符数 vs 框架最终给出的文本。前者更少就是
             # "有内容没送到用户眼前"（用户看到的是半句话）。这条 WARN 只在
             # 真发生不一致时出现，平时零噪音 —— 排查时不必再靠对照状态文件。
@@ -2713,19 +3085,35 @@ class ChatCoreNeoPlugin(Star):
             # SIMULATED_USER_TEXT 当成用户消息写进账号（污染状态/记忆），
             # 印象 msg_count 也只计真实用户轮。
             simulated = compat.is_simulated(event)
-            # 印象的 uid 与轮数**只对真实用户轮有意义**，所以赋值在下面的
-            # `if not simulated:` 里。但末尾的印象钩子是**无条件读**这两个名字的
-            # —— 合成事件（主动消息 / 戳一戳回应）会跳过赋值那一支，于是读到
-            # 未绑定的局部名，抛
-            #     UnboundLocalError: cannot access local variable 'imp_count'
-            # 每发一条主动消息就踩一次（2026-09-16 线上「最近错误」）。
-            # 这里先给默认值，把"合成事件不推进印象"这件事表达成数据而不是分支。
+            active_costars = [
+                str(x).strip()
+                for x in (event.get_extra(X_COSTARS) or [])
+                if str(x).strip() and str(x).strip() != pid
+            ]
+            spoke_map: dict[str, str] = {}
+            if active_costars:
+                _name_to_pid: dict[str, str] = {}
+                for _ap in [pid, *active_costars]:
+                    _ad = self.personas.get(_ap)
+                    if _ad is not None:
+                        if _ad.display_name:
+                            _name_to_pid[_ad.display_name] = _ap
+                        _name_to_pid[_ad.id] = _ap
+                    else:
+                        _name_to_pid[_ap] = _ap
+                spoke_map = split_reply_by_speaker(
+                    resp.completion_text or "", _name_to_pid, default_pid=pid)
+
+            main_spoke = (not active_costars) or (pid in spoke_map)
+            main_log_reply = (spoke_map.get(pid, "") if active_costars
+                              else (resp.completion_text or ""))
+
+            # 印象的 uid 与轮数**只对真实用户轮有意义**
             imp_uid = ""
             imp_count = 0
-            if not simulated:
-                # 印象轮数计数（存储里持久化，重启不丢）
+            if not simulated and main_spoke:
                 imp_uid = (event.get_extra(X_IMP_UID, "")
-                           or self._impression_uid(event, uid, umo))
+                           or self._impression_uid(event, uid, umo, persona_id=pid))
                 try:
                     imp = self.state.load_impression(imp_uid)
                     imp["msg_count"] = int(imp.get("msg_count", 0) or 0) + 1
@@ -2734,26 +3122,20 @@ class ChatCoreNeoPlugin(Star):
                 except Exception:
                     imp_count = 0
 
+            _refused = bool(event.get_extra(X_REFUSED_TURN, False))
+            _keep_refusal = bool(self._cfg("save_refusal_to_history", False))
             if self._cfg("save_conversation_log", True):
-                if not simulated:
+                if not simulated and main_spoke:
                     st.append_user(self._store_user_msg(user_msg), uid)
-                # 本轮**最终是拒答**（两次重试都没救回来）时不落 assistant：
-                # 下一轮上下文里不能有"我拒了"这根接力棒 —— 模型读到自己上一轮
-                # 拒绝会继续拒（2026-11-20 grok-4.7 连续 5 轮自我加固）。
-                # 用户仍然收到了原拒答（不制造空回复），只是它不进历史。
-                _refused = bool(event.get_extra(X_REFUSED_TURN, False))
-                _keep_refusal = bool(self._cfg("save_refusal_to_history", False))
                 if self._cfg("save_bot_state_to_history", True) and not (
-                        _refused and not _keep_refusal):
+                        _refused and not _keep_refusal) and main_log_reply:
                     st.append_assistant(
-                        self._thought(st, resp.completion_text or ""),
-                        content=resp.completion_text or "")
+                        self._thought(st, main_log_reply),
+                        content=main_log_reply)
                 elif _refused and not _keep_refusal:
                     logger.info(
                         "[chatcore_neo] 拒答未落历史（防自我锚点）"
                         f"　umo={umo!r}")
-                # `0` 是合法值（0 = 不限 / 0 = 不按时间窗保留），
-                # 用 `or` 兜底会把它换成默认值 → schema 写的"0=不限"永远做不到
                 st.groom(
                     _int_or(self._cfg("max_history_count"), 30),
                     _int_or(self._cfg("history_timeout_seconds"), 600))
@@ -2767,24 +3149,73 @@ class ChatCoreNeoPlugin(Star):
             if bool(self._cfg("debug", False)):
                 logger.info(f"[chatcore_neo] {st.snapshot()}")
 
+            # 副人格印象平权：本轮实际开口的副人格同样记录各自对话日志并推进印象总结
+            costar_imp_tasks: list[tuple[str, str, list[dict], int]] = []
+            if active_costars and not simulated:
+                _max_hist = _int_or(self._cfg("max_history_count"), 30)
+                _hist_to = _int_or(self._cfg("history_timeout_seconds"), 600)
+                for _cid in active_costars:
+                    _creply = spoke_map.get(_cid, "")
+                    if not _creply:
+                        continue
+                    _cdoc = self.personas.get(_cid)
+                    if _cdoc is None:
+                        continue
+                    _co_st = self.state.load(umo, _cid, uid)
+                    if self._cfg("save_conversation_log", True):
+                        _co_st.append_user(self._store_user_msg(user_msg), uid)
+                        if self._cfg("save_bot_state_to_history", True) and not (
+                                _refused and not _keep_refusal):
+                            _co_st.append_assistant(
+                                self._thought(_co_st, _creply),
+                                content=_creply)
+                        _co_st.groom(_max_hist, _hist_to)
+                        self.state.save(umo, _cid, uid, _co_st)
+                    _c_imp_uid = self._impression_uid(
+                        event, uid, umo, persona_id=_cid)
+                    _c_imp_count = 0
+                    try:
+                        _c_imp = self.state.load_impression(_c_imp_uid)
+                        _c_imp["msg_count"] = int(_c_imp.get("msg_count", 0) or 0) + 1
+                        self.state.save_impression(_c_imp_uid, _c_imp)
+                        _c_imp_count = _c_imp["msg_count"]
+                    except Exception:
+                        _c_imp_count = 0
+                    if _c_imp_count:
+                        costar_imp_tasks.append((
+                            _c_imp_uid, _cdoc.display_name,
+                            list(_co_st.conversation_log), _c_imp_count))
+
             # 记忆写入放后台任务，不阻塞本轮回复；合成事件无真实用户消息，跳过。
-            # 本轮**最终是拒答**时同样跳过：长期记忆比历史更久远，一旦写进去
-            # 就会长期把"我拒了这件事"喂回模型（A5 的自我锚点防护）。
             _refused_final = bool(event.get_extra(X_REFUSED_TURN, False))
             if (self.memory.available and user_msg.strip() and not simulated
                     and not _refused_final):
-                self._spawn(self._remember(
-                    umo, pid, mem_uid, user_msg, resp.completion_text or "",
-                    event.get_sender_name() or ""))
+                if active_costars:
+                    _participating = self._costar_participating(
+                        [pid, *active_costars], spoke_map,
+                        user_msg, resp.completion_text or "", default_pid=pid)
+                    _sp_names = [self._pname(p) for p in [pid, *active_costars]]
+                    _sp_transcript = format_speaker_transcript(
+                        resp.completion_text or "", _sp_names,
+                        main_name=self._pname(pid))
+                    self._spawn(self._remember_multi(
+                        umo, _participating, mem_uid, user_msg,
+                        resp.completion_text or "", _sp_transcript,
+                        event.get_sender_name() or "", spoke_map=spoke_map))
+                else:
+                    self._spawn(self._remember(
+                        umo, pid, mem_uid, user_msg, resp.completion_text or "",
+                        event.get_sender_name() or ""))
 
             # 印象总结同样后台化（到轮数阈值才真的跑）。
-            # 合成事件（主动消息/戳一戳回应）没有真实用户发言，`imp_count`
-            # 恒为 0，不会在这里触发总结 —— 也就不会给它算印象轮数。
             _doc = self.personas.get(pid)
-            if _doc is not None and imp_count:
+            if _doc is not None and imp_count and main_spoke:
                 self._spawn(self.impressions.maybe_update(
                     umo, imp_uid, _doc.display_name,
                     st.conversation_log, imp_count))
+            for _c_uid, _c_name, _c_log, _c_cnt in costar_imp_tasks:
+                self._spawn(self.impressions.maybe_update(
+                    umo, _c_uid, _c_name, _c_log, _c_cnt))
         except Exception as e:
             self._stats["errors"] += 1
             self._last_error = repr(e)
@@ -3297,6 +3728,74 @@ class ChatCoreNeoPlugin(Star):
             parts.append("角色人设摘录（帮助把握口吻）：\n" + body[:300])
         return "\n".join(parts)
 
+    def _costar_participating(self, active_pids: list[str],
+                              spoke_map: dict[str, str],
+                              user_msg: str, reply: str,
+                              *, default_pid: str = "") -> list[str]:
+        """筛选本轮实际参与的激活人格（开口说话 或 被明确提及）。"""
+        haystack = f"{user_msg or ''}\n{reply or ''}"
+        out: list[str] = []
+        for p in active_pids:
+            if not p or p in out:
+                continue
+            if p in spoke_map:
+                out.append(p)
+                continue
+            d = self.personas.get(p)
+            if d is None:
+                continue
+            names = [d.display_name, *(getattr(d, "aliases", None) or ())]
+            if any(str(nm).strip() and len(str(nm).strip()) >= 2
+                   and str(nm).strip() in haystack for nm in names):
+                out.append(p)
+        if not out and default_pid:
+            out.append(default_pid)
+        return out
+
+    async def _remember_multi(self, umo: str, pids: list[str], uid: str,
+                              user_msg: str, reply: str,
+                              speaker_reply: str,
+                              user_name: str = "",
+                              spoke_map: dict[str, str] | None = None) -> None:
+        """多人同台共享现场记录：缓冲只存 1 份，按各自第一人称并发固化。"""
+        try:
+            clean_pids = [p for p in dict.fromkeys(pids) if p]
+            if not clean_pids:
+                return
+            key = self.groups.group_of(umo)
+            self.memory.note_turn(
+                key, user_msg, reply,
+                persona=clean_pids[0], uid=uid, user_name=user_name,
+                personas=clean_pids, speaker_reply=speaker_reply)
+            if self.groups.in_group(umo):
+                smap = spoke_map or {}
+                for p in clean_pids:
+                    try:
+                        self.group_journal.add(
+                            key, umo, uid, user_msg,
+                            smap.get(p) or speaker_reply or reply,
+                            persona=p)
+                    except Exception as e:
+                        logger.debug(f"[chatcore_neo] 组内近况写入失败: {e!r}")
+            due = [p for p in clean_pids
+                   if self.memory.should_consolidate(key, persona=p)]
+            if due:
+                results = await asyncio.gather(*(
+                    self.memory.consolidate(
+                        key, session_id=key, persona_id=p, umo=umo,
+                        persona_desc=self._persona_desc(p),
+                        self_name=self._pname(p))
+                    for p in due
+                ), return_exceptions=True)
+                for p, r in zip(due, results):
+                    if isinstance(r, dict) and r:
+                        logger.info(
+                            f"[chatcore_neo] 多人格记忆固化({p}): "
+                            f"{r['facts']} 条事实 / {len(r['topics'])} 个话题"
+                            + ("（降级）" if r.get("degraded") else ""))
+        except Exception as e:
+            logger.debug(f"[chatcore_neo] 多人格记忆写入失败: {e!r}")
+
     async def _remember(self, umo: str, pid: str, uid: str,
                         user_msg: str, reply: str,
                         user_name: str = "") -> None:
@@ -3643,8 +4142,9 @@ class ChatCoreNeoPlugin(Star):
     async def persona_switch_tool(self, event: AstrMessageEvent, persona: str):
         """【仅特权用户】把**当前会话**切换为另一个人格，立即生效。
 
-        **本会话若属于记忆组，本工具会被拒绝（error=group_locked）**——组人格
-        由管理台统一管理，收到这个错误就把原因转告对方，不要再重试。
+        **只影响本会话**：记忆组里也一样，不会连带改组里别人的会话（2026-11-30
+        改口径；组人格只是新成员的默认值）。切换后本会话读的是**新人格自己**
+        那份记忆（记忆按人格分桶），所以「换人格」同时也换了记忆线，这是预期。
         仅当对方明确要求「换成 / 扮演 / 切换成 xx 人格」时调用；普通成员无权。
         调用成功后本会话由新人格接管：你正在生成的这条回复会被丢弃，随后你会
         以新人格的身份顺着对话继续回复用户——不要在切换后重复道别或解释。
@@ -3687,36 +4187,10 @@ class ChatCoreNeoPlugin(Star):
                     "success": False, "error": "not_granted",
                     "message": self._persona_denied(umo),
                 }, ensure_ascii=False)
-            # 组内会话的人格由「记忆组」统一管理：`_persona_for` 里**组人格优先级
-            # 高于会话覆盖**，所以这里放行改的不是"这一个会话" —— 实际会把整个
-            # 组的人格改掉（组内所有会话一起换人格、一起改群名片、一起切对话
-            # 历史）。实测事故（2026-11-22 16:40）：一个私聊里调用本工具，
-            # ADOFAI_Banyan 全组 13 个会话一起从「火花」变成「昔涟」。
-            # 与 WebUI 单会话下拉的入组锁保持同一口径：一律拒绝。
-            try:
-                if self.groups.in_group(umo):
-                    gname = self.groups.group_of(umo)
-                    gpid = str(self.groups.persona_of(gname) or "")
-                    gdoc = self.personas.get(gpid) if gpid else None
-                    logger.info(
-                        f"[chatcore_neo] persona_switch 被拒（会话在记忆组内）"
-                        f" umo={umo!r} group={gname!r} want={doc.id!r}")
-                    return json.dumps({
-                        "success": False,
-                        "error": "group_locked",
-                        "group": gname,
-                        "message": (
-                            f"本会话属于记忆组「{gname}」，组内人格由该组统一管理"
-                            f"（当前组人格："
-                            f"{gdoc.display_name if gdoc else '（未设置）'}），"
-                            "单会话切换在组内不会生效，已拒绝本次切换。"
-                            "请转告对方：要换人格请到管理台「记忆组」页修改组人格"
-                            "（会作用于组内全部会话），或先把该会话移出该组。"
-                            "不要重复调用本工具，也不要声称已经切换。"),
-                    }, ensure_ascii=False)
-            except Exception as e:
-                logger.debug(
-                    f"[chatcore_neo] persona_switch 组检查失败，按放行处理: {e!r}")
+            # 2026-11-30：组内**不再**拒绝单会话切换。
+            # 旧逻辑拒绝的理由是「组人格优先级高于会话覆盖，放行等于换整组」；
+            # 现在优先级反过来（`_persona_for` 会话优先），放行就真的只改这一个
+            # 会话，组里其它会话不动 —— 拒绝的理由已经不存在了。
             # ① 应用切换（与 /persona 命令共用同一套：会话覆盖 + 群名片 + 提醒）
             self._apply_persona_switch(umo, doc, event, sync_context=False)
             # **在重入前先把对话历史切走**：否则重入时若仍留在旧人格的对话里，
@@ -4167,18 +4641,10 @@ class ChatCoreNeoPlugin(Star):
         if sync_context:
             self._sync_session_persona_context_bg(
                 umo, new_pid=doc.id, event=event)
-        # 人格组：组内任一会话切换，全组跟着换
-        try:
-            if self.groups.in_group(umo):
-                gname = self.groups.group_of(umo)
-                self.groups.set_persona(gname, doc.id)
-                for u in self.groups.members(gname):
-                    self._session_persona.set(u, doc.id)
-                    self._persona_switch_notice[u] = notice
-                    if sync_context and u != umo:
-                        self._sync_session_persona_context_bg(u, new_pid=doc.id)
-        except Exception as e:
-            logger.warning(f"[chatcore_neo] 同步人格组失败: {e!r}")
+        # 2026-11-30：**不再**把切换传染给整组。
+        # 组人格只是新成员的默认值，会话自己的选择说了算；记忆按人格分桶
+        # （atoms.persona + 严格隔离），所以同一组里各会话可以各是各的人格。
+        # 「换整组」这个能力保留在 `/persona group <名称>` 里，人类手敲才生效。
         return old
 
     async def _reenter_after_persona_switch(self, event: AstrMessageEvent, umo: str,
@@ -4244,7 +4710,7 @@ class ChatCoreNeoPlugin(Star):
             return int(self._cfg("initial_affection", 65) or 0)
         if self.privilege.tier(uid, scope=umo) == "intimate":
             return int(self._cfg("initial_affection", 65) or 0)
-        return int(self._cfg("group_member_initial_affection", 30) or 0)
+        return int(self._cfg("group_member_initial_affection", 45) or 0)
 
     def _unrestricted(self, scope: str = "") -> set:
         """不受制约用户 = 该会话生效的特权名单 + 配置的 unrestricted_list。"""
@@ -4867,19 +5333,24 @@ class ChatCoreNeoPlugin(Star):
         ]
         return "\n".join(lines[-self._LIVE_INJECT:])
 
+    def _resolve_session_rules(self, umo: str, is_private: bool) -> tuple[int, set[str]]:
+        """求某会话最终生效的 (发言模式, 额外规则集合)。"""
+        from .core.session_params import resolve_rules
+        try:
+            ov = dict(self._session_params.get(umo) or {})
+        except Exception:
+            ov = {}
+        global_mode = int(self._cfg("private_msg_mode", 1) or 1)
+        return resolve_rules(is_private, ov, global_mode=global_mode)
+
     def _resolve_session_params(self, umo: str, is_private: bool) -> tuple[int, bool]:
         """求某会话最终生效的 (发言模式, 是否启用 NSFW)。
 
         显式覆盖（_session_params.json）> 会话类型默认：群聊=纯信息/关NSFW，
         私聊=全局 private_msg_mode / 开NSFW。解析细节见 core/session_params.py。
         """
-        from .core.session_params import resolve
-        try:
-            ov = dict(self._session_params.get(umo) or {})
-        except Exception:
-            ov = {}
-        global_mode = int(self._cfg("private_msg_mode", 1) or 1)
-        return resolve(is_private, ov, global_mode=global_mode)
+        eff_mode, eff_rules = self._resolve_session_rules(umo, is_private)
+        return eff_mode, ("nsfw" in eff_rules)
 
     @staticmethod
     def _nsfw_suppressed(event: AstrMessageEvent) -> bool:
@@ -5503,29 +5974,36 @@ class ChatCoreNeoPlugin(Star):
             comps.append(Plain(text))
         await event.send(MessageChain(comps))
         ctx["last_send"] = time.time()
-        if text and self.tts.enabled:
-            # 流式下 TTS 必须是**异步补发**的：合成是秒级阻塞，串在流里
-            # 会把后面所有分段一起卡住。锁保证音频与文字同序。
-            self._spawn(self._stream_tts(event, text, ctx))
+        if text:
+            # 2026-11-30：流式下也改成**同步等待**，理由与需求一致 ——
+            # 「下一段发出之前，上一段语音必须先发出去」。异步 `_spawn`
+            # 会让音频落后于后续分段（甚至落后于下一段描写）。
+            # 代价是合成（秒级）会卡住流式消费循环，所以流式与 TTS 设计上
+            # 互斥（配置页会隐藏 TTS 项），真正同时开的时候才吃这个代价。
+            await self._stream_tts(event, text, ctx)
         return True, len(text)
 
     async def _stream_tts(self, event: AstrMessageEvent, text: str,
                           ctx: dict) -> None:
-        """流式模式下的语音：每段文字发出后补一条音频（失败静默降级）。"""
+        """流式模式下的语音：每段文字发出后补一条音频（失败静默降级）。
+
+        2026-11-30 起：
+        * 走 `_tts_gate`（按实例开关 / 仅私聊 / 人格音色），音色按人格传；
+        * 只给**台词段**配音，括号描写段只发文字（剧情向的"描写→台词→描写"节奏）。
+        """
         try:
-            if not self.tts.should_synthesize(
-                    text, is_private=bool(ctx.get("is_private", True))):
+            umo = str(ctx.get("umo") or event.unified_msg_origin)
+            is_private = bool(ctx.get("is_private", True))
+            ok, voice, reason = self._tts_gate(umo, is_private=is_private)
+            if not ok:
+                logger.debug(f"[chatcore_neo] 流式 TTS 跳过：{reason}　umo={umo!r}")
                 return
-            lock = ctx.get("lock")
-            if lock is None:
-                rec = await self.tts.synthesize(text)
-            else:
-                async with lock:
-                    rec = await self.tts.synthesize(text)
-            if rec is None:
+            mode = ctx.get("mode", MODE_NARRATIVE if is_private else MODE_PLAIN)
+            if mode == MODE_NARRATIVE and self._is_scene_desc(text):
+                logger.debug(f"[chatcore_neo] 流式 TTS 跳过描写段　umo={umo!r}")
                 return
-            from astrbot.core.message.message_event_result import MessageChain
-            await event.send(MessageChain([rec]))
+            tts = self._tts_for(umo)
+            await self._send_voice(event, tts, voice, text, umo)
         except Exception as e:
             logger.debug(f"[chatcore_neo] 流式 TTS 失败（降级为纯文字）: {e!r}")
 
@@ -5777,24 +6255,23 @@ class ChatCoreNeoPlugin(Star):
             except Exception as e:
                 logger.debug(f"[chatcore_neo] 标记/分段处理失败: {e!r}")
 
-        # ---- 2) TTS（独立于上面两个开关，失败静默降级为纯文字）----
+        # ---- 2) TTS ----
         # **命令输出永不合成语音**：指令返回的是结构化文本（帮助列表、数值
         # 结果、路径、人格名…），念出来既没有意义，又会把一次命令变成
         # 「一条文字 + 一条语音」两条消息。这与上面「命令输出不参与分段」
         # 同源 —— 命令结果不是聊天回复，不该走回复的输出管线。
-        if self.tts.enabled and not cmd_output:
+        #
+        # 2026-11-30 改：不再「整条合成一条挂在链尾」。
+        #   * 剧情向：按段发送，台词段紧跟自己的语音（同步 await，保证
+        #     下一段描写发出前，上一段语音已经发出去）；
+        #   * 纯信息：文字发完后整条合成一条；
+        #   * 发不出语音（开关关 / 仅私聊 / 人格没音色）时 `_emit_with_tts`
+        #     返回 False，把发送交回框架，行为和以前一致。
+        if not cmd_output:
             try:
-                text_only = "".join(
-                    c.text for c in res.chain
-                    if isinstance(c, Plain) and getattr(c, "text", ""))
-                if self.tts.should_synthesize(
-                        text_only, is_private=event.is_private_chat()):
-                    rec = await self.tts.synthesize(
-                        text_only[:self.tts.max_chars])
-                    if rec is not None:
-                        res.chain = list(res.chain) + [rec]
+                await self._emit_with_tts(event, res)
             except Exception as e:
-                logger.debug(f"[chatcore_neo] TTS 失败: {e!r}")
+                logger.warning(f"[chatcore_neo] TTS 输出阶段异常: {e!r}")
 
     # ------------------------------------------------------------------ /persona
     @filter.command("character")
@@ -6330,6 +6807,53 @@ class ChatCoreNeoPlugin(Star):
                 f"最近一次分区块：{p}")
             return
 
+        # `/persona group <名称>`：人类手敲才有的「换整组」。
+        # 与下面裸写 `/persona <名称>`（只换本会话）分开，是因为 2026-11-30 起
+        # 组人格只是默认值 —— 换整组必须由人明确要求，模型/顺手敲一下不该
+        # 连带 13 个会话一起换人格换记忆线。
+        if sub == "group" and len(args) >= 2:
+            doc = self.personas.resolve(args[-1])
+            if doc is None:
+                yield event.plain_result(self._not_found(args[-1], umo))
+                return
+            if not self._persona_ok(umo, doc):
+                yield event.plain_result(self._persona_denied(umo))
+                return
+            try:
+                if not self.groups.in_group(umo):
+                    yield event.plain_result(
+                        "本会话不在任何记忆组里；换人格用 `/persona <名称>` 即可")
+                    return
+                gname = self.groups.group_of(umo)
+            except Exception as e:
+                yield event.plain_result(f"读记忆组失败：{e!r}")
+                return
+            self.groups.set_persona(gname, doc.id)      # 默认值也跟着更新
+            notice = (
+                f"人格已切换：你现在扮演的是「{doc.display_name}」"
+                f"（id: {doc.id}）。从现在起请彻底以新角色的身份、口吻、"
+                "称呼体系回应，不要再用旧角色的自称或人名。")
+            n = 0
+            for u in self.groups.members(gname):
+                self._session_persona.set(u, doc.id)
+                self._persona_switch_notice[u] = notice
+                try:
+                    await self._sync_session_persona_context(u, new_pid=doc.id)
+                except Exception:
+                    pass
+                _card = getattr(self, "_set_group_card", None)
+                if callable(_card) and callable(getattr(self, "_spawn", None)):
+                    try:
+                        self._spawn(_card(u, doc))
+                    except Exception:
+                        pass
+                n += 1
+            yield event.plain_result(
+                f"已切换整个记忆组「{gname}」的人格 → {doc.display_name}"
+                f"（{doc.id}），共 {n} 个会话\n"
+                "组内每个人格各有一份记忆，换人格 = 换到那个人格自己的记忆线")
+            return
+
         # 兜底：把最后一个参数当人格名
         doc = self.personas.resolve(args[-1])
         if doc is None:
@@ -6342,38 +6866,26 @@ class ChatCoreNeoPlugin(Star):
         self._apply_persona_switch(umo, doc, event, sync_context=False)
         await self._sync_session_persona_context(
             umo, new_pid=doc.id, event=event)
-        try:
-            if self.groups.in_group(umo):
-                gname = self.groups.group_of(umo)
-                for u in self.groups.members(gname):
-                    if u != umo:
-                        await self._sync_session_persona_context(
-                            u, new_pid=doc.id)
-        except Exception:
-            pass
-        # 命令入口保留「换全组」的能力（人类手动敲、意图明确），但**必须说清
-        # 楚改的是整个组**：组人格优先级高于会话覆盖，命令与 persona_switch
-        # 工具走的是同一条 `_apply_persona_switch`，一样会改组人格。
-        # 工具侧已改为直接拒绝（LLM 不该有改全组的权限），命令侧只做如实告知。
+        # 2026-11-30：**只换本会话**。组人格降为默认值之后，「换人格」不再
+        # 连带改组里别人的会话；要换整组走 `/persona group <名称>`。
+        hint = ""
         try:
             if self.groups.in_group(umo):
                 gname = self.groups.group_of(umo)
                 n = len(self.groups.members(gname))
-                yield event.plain_result(
-                    f"已切换整个记忆组「{gname}」的人格"
-                    f" → {doc.display_name}（{doc.id}）\n"
-                    f"该组共 {n} 个会话，全部一起切换"
-                    f"（群名片与对话历史已对齐）")
-                return
+                hint = (f"\n（只改了本会话。要换整个记忆组「{gname}」"
+                        f"的 {n} 个会话，用 `/persona group {doc.id}`）")
         except Exception:
             pass
-        yield event.plain_result(f"本会话人格已切换为 {doc.display_name}（{doc.id}）")
+        yield event.plain_result(
+            f"本会话人格已切换为 {doc.display_name}（{doc.id}）{hint}")
 
     def _persona_sub_help(self) -> str:
         """/persona 可用子命令速览（附在无参/current/help 输出后）。"""
         return (
             "\n\n可用子命令：\n"
-            "  人格：list｜<名称> 切换｜reset｜global <名称>｜reload｜new｜"
+            "  人格：list｜<名称> 切本会话｜group <名称> 切整组｜reset｜"
+            "global <名称>｜reload｜new｜"
             "edit｜add｜rm｜inject｜preview｜world\n"
             "  状态：state｜attention｜doctor｜admin\n"
             "  数据：graph｜segment｜groups｜memory｜forget｜impression\n"
@@ -6396,6 +6908,67 @@ class ChatCoreNeoPlugin(Star):
         elif umo:
             msg += "\n（本实例没有相近的可用人格，完整名单见 /persona list）"
         return msg
+
+    @filter.command("yandere")
+    async def yandere_command(self, event: AstrMessageEvent):
+        """/yandere [on|开|off|关] —— 仅特权用户可用的会话级病娇执念开关。"""
+        from .core.session_params import RULE_IDS, normalize_override
+
+        umo = event.unified_msg_origin
+        is_private = event.is_private_chat()
+        uid = self._sender_id(event) if not is_private else ""
+        tier = self.privilege.tier(uid, scope=umo) if uid else "intimate"
+        if tier != "intimate":
+            yield event.plain_result("该指令仅特权用户（等级 1）可用。")
+            return
+
+        tokens = (event.message_str or "").strip().split()
+        if tokens and tokens[0].lstrip("/") == "yandere":
+            tokens = tokens[1:]
+        act = (tokens[0].strip().lower() if tokens else "")
+
+        eff_mode, eff_rules = self._resolve_session_rules(umo, is_private)
+        cur_on = "yandere" in eff_rules
+
+        if not act or act in ("status", "状态"):
+            st_txt = "已开启" if cur_on else "未开启"
+            yield event.plain_result(
+                f"病娇执念模式（本会话）：{st_txt}（仅对特权用户生效）。\n"
+                "用法：/yandere on | /yandere off")
+            return
+
+        if act in ("on", "开", "1", "true", "enable"):
+            target = True
+        elif act in ("off", "关", "0", "false", "disable"):
+            target = False
+        else:
+            yield event.plain_result("用法：/yandere [on|开|off|关]")
+            return
+
+        try:
+            ov = dict(self._session_params.get(umo) or {})
+        except Exception:
+            ov = {}
+        if ov.get("rules") is None:
+            rules_set = {"nsfw"} if is_private else set()
+        else:
+            rules_set = {str(x).strip() for x in (ov.get("rules") or [])
+                         if str(x).strip() in RULE_IDS}
+        if target:
+            rules_set.add("yandere")
+        else:
+            rules_set.discard("yandere")
+        ov["rules"] = [r for r in RULE_IDS if r in rules_set]
+        norm = normalize_override(ov)
+        self._session_params.set(umo, norm)
+
+        if target:
+            tip = "已在本会话开启病娇执念模式（仅对特权用户生效）。"
+            if not is_private and eff_mode == MODE_PLAIN:
+                tip += "\n提示：当前群聊为纯信息无括号模式；如需动作神态描写，可在 WebUI 切为剧情向。"
+            yield event.plain_result(tip)
+        else:
+            yield event.plain_result("已在本会话关闭病娇执念模式。")
 
     # ------------------------------------------------------------------ 卸载
     async def terminate(self):
@@ -6433,4 +7006,5 @@ class ChatCoreNeoPlugin(Star):
                 fn()
             except Exception as e:
                 logger.warning(f"[chatcore_neo] 卸载时保存「{name}」失败: {e!r}")
+
 

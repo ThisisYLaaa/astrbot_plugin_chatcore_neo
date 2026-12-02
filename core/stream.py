@@ -124,12 +124,21 @@ def _sent_ends(text: str, start: int) -> list:
 
     `start` 就是"碎片合并下限"：早于它的句末标点不切，留给后面的内容
     一起发（否则会出现「嗯。」这种一两个字一条的碎嘴）。
+
+    **连续标点只在最后一个之后给切点**（2026-11-30 修）：`……` / `！！！！` /
+    `♪♪` 是语气整体；旧实现每个字符都给切点，于是流式下一旦缓冲区越过
+    `min_len`，就会在标点串中间切开，用户收到一条只有 `…` 的消息，
+    下一段以 `！！！` 开头。
     """
     out: list = []
+    n = len(text)
     i = max(1, int(start or 1))
-    while i < len(text):
-        if text[i - 1] in SENT_END:
-            out.append(i)
+    while i < n:
+        ch = text[i - 1]
+        if ch in SENT_END:
+            nxt = text[i] if i < n else ""
+            if not (nxt and nxt in SENT_END and ch != "\n" and nxt != "\n"):
+                out.append(i)
         i += 1
     return out
 
@@ -264,17 +273,34 @@ class StreamSplitter:
     def _cut(self, safe: str) -> int:
         """第一个**合法**的切点；0 = 此刻还不该切。
 
-        合法性只有一条：切出来的段**不能"只有名牌"**。名牌（`【角色名】`）
-        必须跟着它后面那段内容走 —— 否则用户会收到一条只写着名字的消息，
-        而那句台词被甩到了后面。实测过的坏形态：
-            `尴尬的…说得那么响 【知更鸟·晴歌】` / `（她把谱本抱得紧了些…）`
-        正确形态：名牌贴在自己那段内容的开头。
+        合法性两条：
+        ① 切出来的段**不能"只有名牌"**（名牌 `【角色名】` 必须跟着它后面那段
+           内容走，否则用户会收到一条只写着名字的消息）；实测坏形态：
+               `尴尬的…说得那么响 【知更鸟·晴歌】` / `（她把谱本抱得紧了些…）`
+        ② 切出来的段**不能只剩标点/空白**（2026-11-30 加）：模型连打
+           `……` / `！！！！` / `♪♪` 时，增量流会把缓冲区停在标点串中间，
+           旧实现就切出一条「…」那样的消息。这类切点直接跳过，等后面有
+           实际内容再切。
         """
-        for idx in self._positions(safe):
-            if self._bare_header(self.buf[:idx]):
+        for idx in sorted(self._positions(safe)):
+            seg = self.buf[:idx]
+            if self._bare_header(seg):
                 continue
-            return idx
+            if not any(ch.isalnum() for ch in seg):
+                continue
+            # 别把标点串切两半：切点后面紧跟同类句末标点就往后吃掉
+            return self._eat_punct_run(idx)
         return 0
+
+    def _eat_punct_run(self, idx: int) -> int:
+        """切点后若还是一串句末标点（`……` / `！！！`），整串留在上一段。
+
+        `\n` 不吃：换行是明确的段落边界，吃进来会让下一段首字被吞。
+        """
+        buf = self.buf
+        while idx < len(buf) and buf[idx] in SENT_END and buf[idx] != "\n":
+            idx += 1
+        return idx
 
     def _positions(self, safe: str) -> list:
         """所有候选切点（升序、去重）。

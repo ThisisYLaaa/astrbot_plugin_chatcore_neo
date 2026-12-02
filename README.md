@@ -6,8 +6,10 @@
 人格状态机、长期记忆、注意力判定、主动消息、流式分段、角色名识别、印象系统，
 再加上 **按平台实例隔离的配置与记忆库**、**人格池 × 实例的授权矩阵**。
 
-> 适用 AstrBot `>= 4.27.0`，Python `3.10+`。当前版本 **v2.3.0**（见 [CHANGELOG](CHANGELOG.md)）。
+> 适用 AstrBot `>= 4.27.0`，Python `3.10+`。当前版本 **v2.4.0**（见 [CHANGELOG](CHANGELOG.md)）。
 > 许可证 MIT，署名要求见文末。
+>
+> **发布范围说明**：本仓库只包含插件本体与配套日常（SFW）技能模板（`skills_template/`），**不提供**角色人格库、测试工具（`tests/`）及 NSFW 规范/技能。
 
 ---
 
@@ -87,19 +89,22 @@
 ### 输出：流式、分段与平台细节
 
 - **真流式**：边生成边发，按最小间隔合并；框架不支持时自动 fallback 到切段
-- **分段**：按句/长度切、标记清洗、去重、补发兜底；私聊与群聊可分别用「子代理」二次切分
+- **分段**：按句/长度切（连续标点 `……` / `！！！！` 不从中间拆断）、标记清洗、去重、补发兜底；私聊与群聊可分别用「子代理」二次切分
 - **标记解析**：`[[at:uid]]`、`[[reply:mid]]` 容错解析（模型常写坏括号）
 - **撤回取消 / 撤回拍一拍**、**戳一戳回应**、**连发合并**、**引用回复**
+- **QQ 自动回复闸门**：对以 `[自动回复]` 开头的消息（如对方 QQ 开启「请勿打扰」触发的自动回复）无条件拦截并停止事件，不设开关，防止互相触发死循环与记录污染
+- **分段语音 & 人格独立音色**：每个人格可独立配置 TTS `voice_id`（未配置则不发语音）；剧情向按描写/台词分段同步发声（与流式传输互斥）
 
 ### 角色名识别与印象
 
 - 消息里出现角色名/外号时注入一张短角色卡（长度、条数、总字数都可限）
-- 按用户自动总结画像（印象），可人工覆写；支持 NSFW 印象单独开关
+- 按「人格 × 用户」自动总结并隔离存储画像（印象），管理页人工覆写可同步多份；支持 NSFW 印象单独开关
 
-### 多人格同台
+### 多人格同台与病娇执念模式
 
-- 剧情模式下同台扮演多个角色，副人格上限可配
+- 剧情模式下同台扮演多个角色，副人格上限可配；主角与副人格各自封装独立 `<role>` 沙箱、记忆与印象，按角色名拆分固化记忆
 - `show_costars` / `update_costars` 工具让模型自己调度
+- **病娇执念模式**：通过 `/yandere [on|开|off|关]` 或 WebUI 会话开关启用（仅对特权用户 Tier 1 生效，普通成员物理隔离），自动剪枝刹车章节并加载共享执念折射滤镜 `yandere.md`
 
 ### 人格池 × 实例授权矩阵
 
@@ -140,7 +145,7 @@ git clone https://github.com/ThisisYLaaa/astrbot_plugin_chatcore_neo.git
 
 插件本身只有代码；**人格提示词装配要读 AstrBot 的 skill 树 `<data>/skills/`**（框架块 `_pfm_framework/` + 各 `func_*` 技能 + `_worlds/` 世界观卡）。
 
-仓库里的 `skills_template/` 提供了**日常（SFW）用的那部分**：纪律、说话风格、格式、场景、状态标注，复制即可用。**NSFW 相关的规范与技能不随仓库发布，需要你自己写**（清单与文件名见 [skills_template/README.md](skills_template/README.md)）。
+仓库里的 `skills_template/` 提供了**日常（SFW）用的那部分**（共 15 份框架切片）：纪律、说话风格、格式、场景、状态标注与病娇执念滤镜（`yandere.md`），复制即可用。**NSFW 相关的规范与技能不随仓库发布，需要你自己写**（清单与文件名见 [skills_template/README.md](skills_template/README.md)）。
 
 > 不复制也能跑：插件会正常加载，只是装配出来的提示词缺少这些框架块，人格表现会明显跑偏。只写日常对话的话，SFW 部分够用；要跑成人向内容，得先自己补齐 `_pfm_framework/nsfw/*` 与对应技能。
 
@@ -162,7 +167,7 @@ git clone https://github.com/ThisisYLaaa/astrbot_plugin_chatcore_neo.git
 
 | 你在哪改 | 影响谁 | 存在哪 |
 |---|---|---|
-| WebUI → 插件配置（`_conf_schema.json`，共 9 组 145 项） | **只是模板**：新建实例时复制一次 | 框架配置 |
+| WebUI → 插件配置（`_conf_schema.json`，共 11 组 172 项） | **只是模板**：新建实例时复制一次 | 框架配置 |
 | 管理页 →「配置」页（选实例） | 该实例**当前**行为 | `instances/<id>/config.json` |
 
 改模板**不会**影响已有实例；要让老实例变，得在管理页里改它的那份。
@@ -247,33 +252,40 @@ git clone https://github.com/ThisisYLaaa/astrbot_plugin_chatcore_neo.git
 ### ⑧ 语音合成
 
 `enable_tts`、`tts_provider`、`tts_only_private`、`tts_max_chars`。
-合成失败会静默降级为纯文字。
+与 `enable_streaming` **互斥**（开启流式时自动隐藏并在保存时关闭）；每个人格须在管理页「人格与角色」单独填写 `voice_id` 才会发声，未填或合成失败时降级为纯文字。
 
 ### ⑨ 管理页
 
 `enable_admin_page`：启用管理接口与内置管理页面。
 
+### ⑩ 年龄线
+
+`age_guard_enabled`、`age_guard_only_grok`、`age_guard_default_age`、`age_guard_rewrite_model`、`age_guard_extra_cues`、`age_guard_keep_young_descriptors`、`age_guard_max_chars`、`age_guard_age_up_persona`、`age_guard_age_up_mode`、`age_guard_stream_guard`、`age_guard_sniff_chars`、`age_guard_sniff_timeout`。
+
+### ⑪ 风格
+
+`style_bank_enabled`、`style_bank_model_keywords`、`style_bank_exemplars`、`style_bank_max_chars`（管理页内配置风格卡、替换表与场景样例）。
+
 ---
 
 ## WebUI 管理页
 
-前端在 `pages/admin/index.html`，后端接口挂在 `/astrbot_plugin_chatcore_neo/*`
+前端在 `pages/admin/index.html`（Windows 11 Fluent 风格单文件界面），后端接口挂在 `/astrbot_plugin_chatcore_neo/*`
 （`core/webadmin.py`，前缀 `API_PREFIX`）。
 
 **入口**：AstrBot WebUI → 插件 → ChatCore Neo → **管理页**（admin）。
 没看到页面就先确认 `enable_admin_page` 是开的；接口注册失败会在日志里 warning。
 
-17 个页签：
+7 大工作区：
 
-> 概览 / 人格 / 人格分配 / 角色 / 状态 / 印象 / 记忆 / 知识图谱 / 注意力 / 交互 /
-> 主动消息 / 会话设置 / 记忆组 / 装配预览 / 自检 / 配置 / 原始数据
+> 🏠 工作台 / 💬 会话中心 / 🎭 人格与角色 / 🧠 记忆与图谱 / 🛡️ 交互与护栏 / ⚙️ 实例与配置 / 🩺 维护与诊断
 
 几个要点：
 
-- **配置页顶部有实例下拉**，另有「（默认模板·仅新建实例用）」一项
-- **人格分配页**是左人格 / 右实例的拖拽授权；容器级事件委托，拖拽不整页重绘
-- **记忆组页 = 人格组**：新建组（组名 / 实例 / 人格）、组卡片（改人格、编辑副人格、逐个移出、改名、删除、一键同步群名片）、会话表（搜索 / 全选 / 批量加入或移出）
-- **知识图谱页**支持人格筛选，画布随容器尺寸重排
+- **实例与配置页**可切换各平台实例或「默认模板（仅新建实例用）」
+- **会话中心**整合会话状态机、主动调度覆盖、会话参数（含 `nsfw` / `yandere` 规则开关）、多人格同台与跨实例记忆组管理
+- **人格与角色页**支持按目录增量同步、结构自检、装配预览与为人格绑定独立 TTS 音色（`voice_id`）
+- **记忆与图谱页**支持双路召回实测、知识图谱可视化（按人格筛选）与多键位用户印象编辑
 - 所有读接口支持 `?inst=<实例 id>`；默认实例回退读，写操作必须指明实例否则报错
 
 ---
@@ -282,7 +294,8 @@ git clone https://github.com/ThisisYLaaa/astrbot_plugin_chatcore_neo.git
 
 | 命令 | 说明 |
 |---|---|
-| `/persona` | 当前人格 / 列表 / 切换 / reset / global / new / edit / add / rm / inject / reload / doctor / preview / state / attention / graph / segment / cast / join / leave |
+| `/persona` | 当前人格 / 列表 / 切换（仅本会话）/ `group`（全组同步切换）/ reset / global / new / edit / add / rm / inject / reload / doctor / preview / state / attention / graph / segment / cast / join / leave |
+| `/yandere` | `[on\|开\|off\|关]` —— 切换当前会话的病娇执念模式（仅特权用户可用） |
 | `/character` | 角色外号库：list / set / del / test |
 | `/chatcore` | 运行统计、自检、清理残留 |
 
@@ -294,6 +307,7 @@ git clone https://github.com/ThisisYLaaa/astrbot_plugin_chatcore_neo.git
 | `show_costars` / `update_costars` | 多人格同台 |
 | `memory_search` / `memory_note` | 记忆召回 / 写入 |
 | `world_list` / `world_search` / `world_read` | 世界观词表 |
+| `nsfw_plot_start` / `nsfw_plot_end` | 开启 / 结束跨轮剧情大纲 flag |
 
 ---
 
@@ -303,12 +317,13 @@ git clone https://github.com/ThisisYLaaa/astrbot_plugin_chatcore_neo.git
 astrbot_plugin_chatcore_neo/
 ├── main.py                 # 插件入口：事件钩子、命令、工具、运行时（按实例一套）
 ├── metadata.yaml           # 插件元信息（name/version/author/支持平台）
-├── _conf_schema.json       # 框架配置模板（9 组 145 项）
+├── _conf_schema.json       # 框架配置模板（11 组 172 项）
 ├── core/
 │   ├── paths.py            # 所有路径从插件自身位置推导
 │   ├── instances.py        # 实例发现、目录、配置加载、「最小可用」预设
 │   ├── persona_pool.py     # 人格池 × 实例授权矩阵
-│   ├── groups.py           # 人格组：组 = 人格 + 成员会话
+│   ├── persona_voices.py   # 人格 → TTS 音色映射（state/_persona_voices.json）
+│   ├── groups.py           # 跨实例记忆组：主实例落点 + 默认人格 + 成员会话
 │   ├── group_journal.py    # 组内近况流水（JSONL）
 │   ├── persona/            # 人格加载、校验、渲染、创作辅助、doctor
 │   ├── memory/             # SQLite 存储、embedder、双路召回、固化
@@ -365,12 +380,11 @@ plugin_data/chatcore_neo/
 
 ## 人格组（跨会话）
 
-- **一个实例可以有多个组**，每组绑定**一个人格** + **任意多个会话**
-- 组内共享：记忆召回按组键共享；任一会话切人格 / 加副人格，**全组一起变**
-- **入组立刻对齐**：人格、副人格、群名片、切换提醒一次性同步到位
+- **支持跨实例归组**：同一个组可以装不同平台实例的会话；`instance` 字段作为**记忆落点（主实例）**，组内成员的记忆读写自动路由到主实例那份 `memory.db`
+- **组人格降为默认值**：会话自己的 `/persona` 选择优先于组人格，副人格为会话级配置；入组只在会话未自选时补种子，用 `/persona group <名称>` 可显式全组同步切换
+- 组内共享：同人格记忆按组键共享（不同人格在池内各自隔离分线）；入组时按需同步群名片与切换提醒
 - **组内近况注入**：某人在会话 b 说话时，把他 1 小时内在同组其他会话里触发过 bot 回复的原话 + bot 当时的回复，按时间正序注入本轮提示词
 - 未入组的会话彼此独立：记忆、人格都各自一份
-- **跨实例归组会被拒绝**：拆库之后同一个组键只能落在一个 `memory.db`
 
 ---
 
@@ -397,7 +411,7 @@ plugin_data/chatcore_neo/
 
 ## 版本与更新日志
 
-当前版本 **v2.3.0**（`metadata.yaml` 的 `version` 与 [CHANGELOG](CHANGELOG.md) 顶部条目一致）。
+当前版本 **v2.4.0**（`metadata.yaml` 的 `version` 与 [CHANGELOG](CHANGELOG.md) 顶部条目一致）。
 
 - [CHANGELOG.md](CHANGELOG.md) — 逐版本的新增 / 变更 / 修复
 - 兼容性：`astrbot_version >= 4.27.0`；支持 `aiocqhttp`、`telegram`、`discord`、`webchat`

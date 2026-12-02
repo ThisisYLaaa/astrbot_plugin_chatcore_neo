@@ -25,8 +25,11 @@ MODE_NARRATIVE = 1          # 剧情向（括号描写）
 MODE_PLAIN = 2              # 纯信息（无括号）
 
 # 已知的额外规则 id（未来扩展时在这里登记，WebUI 会读取这个常量）
-RULE_IDS: tuple[str, ...] = ("nsfw",)
-RULE_LABELS: dict[str, str] = {"nsfw": "NSFW"}
+RULE_IDS: tuple[str, ...] = ("nsfw", "yandere")
+RULE_LABELS: dict[str, str] = {
+    "nsfw": "NSFW",
+    "yandere": "病娇执念（仅Tier1）",
+}
 
 MODE_LABELS: dict[int, str] = {
     MODE_NARRATIVE: "剧情向（括号描写）",
@@ -58,6 +61,30 @@ def normalize_override(values: dict | None) -> dict:
     return out
 
 
+def resolve_rules(is_private: bool, override: dict | None = None,
+                  global_mode: int | None = None) -> tuple[int, set[str]]:
+    """求某会话的最终生效 (发言模式, 额外规则集合)。
+
+    私聊默认规则含 `nsfw`、不含 `yandere`；群聊默认规则为空集。
+    显式覆盖的 `rules`（含空数组 `[]`）整体覆盖默认集。
+    """
+    ov = override or {}
+    if is_private:
+        eff_mode = int(ov.get("mode") or global_mode or MODE_NARRATIVE)
+        default_rules = {"nsfw"}
+    else:
+        eff_mode = int(ov.get("mode") or MODE_PLAIN)
+        default_rules = set()
+    if eff_mode not in (MODE_NARRATIVE, MODE_PLAIN):
+        eff_mode = MODE_NARRATIVE if is_private else MODE_PLAIN
+    rules_ov = ov.get("rules")
+    if rules_ov is not None:
+        eff_rules = {str(x).strip() for x in rules_ov if str(x).strip() in RULE_IDS}
+    else:
+        eff_rules = default_rules
+    return eff_mode, eff_rules
+
+
 def resolve(is_private: bool, override: dict | None = None,
             global_mode: int | None = None) -> tuple[int, bool]:
     """求某会话的最终生效 (发言模式, 是否启用 nsfw)。
@@ -65,24 +92,16 @@ def resolve(is_private: bool, override: dict | None = None,
     `override` 为 `_session_params.json` 里该会话的值（已归一化或原始 dict）；
     `global_mode` 为配置文件里的 `private_msg_mode`（私聊默认发言模式）。
     """
-    ov = override or {}
-    if is_private:
-        eff_mode = int(ov.get("mode") or global_mode or MODE_NARRATIVE)
-        rules = ov.get("rules")
-        eff_nsfw = ("nsfw" in rules) if rules is not None else True
-    else:
-        eff_mode = int(ov.get("mode") or MODE_PLAIN)
-        rules = ov.get("rules")
-        eff_nsfw = ("nsfw" in rules) if rules is not None else False
-    if eff_mode not in (MODE_NARRATIVE, MODE_PLAIN):
-        eff_mode = MODE_NARRATIVE if is_private else MODE_PLAIN
-    return eff_mode, bool(eff_nsfw)
+    eff_mode, eff_rules = resolve_rules(is_private, override, global_mode=global_mode)
+    return eff_mode, ("nsfw" in eff_rules)
 
 
 def describe(is_private: bool, override: dict | None = None,
              global_mode: int | None = None) -> dict:
     """给 WebUI 用：显式覆盖 + 解析后生效值 + 是否继承。"""
-    mode, nsfw = resolve(is_private, override, global_mode)
+    mode, eff_rules = resolve_rules(is_private, override, global_mode)
+    nsfw = "nsfw" in eff_rules
+    yandere = "yandere" in eff_rules
     ov = override or {}
     # 「继承」到底继承成什么，页面必须能直接显示出来 —— 否则私聊那行写着
     # 「继承（全局设置）」，用户看不出它实际是剧情向（2026-10-30 用户反馈）。
@@ -95,12 +114,15 @@ def describe(is_private: bool, override: dict | None = None,
         "override_rules": ov.get("rules"),
         "mode": mode,
         "mode_label": MODE_LABELS.get(mode, str(mode)),
+        "rules": [r for r in RULE_IDS if r in eff_rules],
         "nsfw": nsfw,
+        "yandere": yandere,
         "inherited": not overridden,
         # 不填覆盖时会用到的（会话类型默认）取值，供页面显示「继承（…）」
         "default_mode": default_mode,
         "default_label": MODE_LABELS.get(default_mode, str(default_mode)),
         "default_nsfw": True if is_private else False,
+        "default_rules": ["nsfw"] if is_private else [],
         # 该会话是否有显式覆盖（页面据此决定要不要给「清除」按钮）
         "overridden": overridden,
     }

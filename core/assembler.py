@@ -98,6 +98,8 @@ class AssemblyInput:
     # 本轮用户没有文字发言（纯图片/表情/@）：必须显式告诉模型，
     # 否则它会把"昵称/周边文本"脑补成用户说过的话
     empty_user_text: bool = False
+    # 会话级病娇执念模式开关（仅对 Tier 1 生效；Tier 2 物理隔离）
+    yandere: bool = False
 
 
 @dataclass
@@ -125,10 +127,13 @@ class PromptAssembler:
     def build_stable(self, inp: AssemblyInput) -> str:
         doc = inp.doc
         parts: list[str] = []
+        yandere_active = bool(inp.yandere and str(inp.tier) in ("1", "intimate"))
+        excl = {"distance_mechanic"} if yandere_active else None
 
         # 1 人格规则（框架 slice 与人格正文各自带标题，不再套外壳）
         l1 = R.build_l1(doc, include_framework=self.framework,
-                        is_private=inp.is_private, msg_mode=inp.msg_mode)
+                        is_private=inp.is_private, msg_mode=inp.msg_mode,
+                        exclude_sections=excl, yandere=yandere_active)
         if inp.include_dialog:
             dialog = doc.read_content("dialog")
             if dialog:
@@ -141,9 +146,9 @@ class PromptAssembler:
         if l2:
             parts.append(l2)
 
-        # 1c 与本轮对象的关系：tier 文件自带「与特权用户的关系与行为（等级 1）」
-        #    标题，不再套一层「与当前用户的关系与行为（引航者）」的壳
-        tier_body = R.load_tier_body(doc, inp.tier)
+        # 1c 与本轮对象的关系：病娇开启且为 Tier 1 时剪除刹车章节并接上折射滤镜
+        tier_body = (R.load_yandere_tier_body(doc, inp.tier)
+                     if yandere_active else R.load_tier_body(doc, inp.tier))
         if tier_body:
             parts.append(tier_body)
 
@@ -205,6 +210,8 @@ class PromptAssembler:
             blocks.append(block)
             sizes[key] = len(block.encode("utf-8"))
 
+        yandere_active = bool(inp.yandere and str(inp.tier) in ("1", "intimate"))
+
         # 3.6 多人格同台（剧情模式下同时扮演多个角色）。放最前，让角色框架
         #     先于数值状态出现 —— 同台时"我是谁"比"我心情如何"更该被先读到。
         add(H_COSTARS, inp.costars, "costars")
@@ -218,19 +225,45 @@ class PromptAssembler:
                 unrestricted=inp.unrestricted,
                 nsfw_enabled=inp.nsfw_enabled,
                 msg_mode=inp.msg_mode,
-                proactive=inp.proactive), "state")
+                proactive=inp.proactive,
+                yandere=yandere_active), "state")
 
-        # 5 用户印象
-        add(H_IMPRESSION, inp.impression, "impression")
+        # 5 用户印象 & 6 记忆召回
+        # 多人格同台时（`inp.costars` 非空），把主角的印象与记忆也装进独立的
+        # `<role name="主角名" type="主角">` 沙箱，与副人格区块对称隔离。
+        if inp.costars and (inp.impression or inp.memories):
+            role_inner: list[str] = []
+            imp_txt = (inp.impression or "").strip()
+            if imp_txt:
+                role_inner.append(f"{H_IMPRESSION}\n{imp_txt}")
+                sizes["impression"] = len(role_inner[-1].encode("utf-8"))
+            if inp.memories:
+                mem_body = (
+                    "（以下为长期记忆召回，仅作背景参考，无需刻意提及，"
+                    "更不要生硬复述；自然契合当前话题时融入即可，"
+                    "无关或生硬时忽略）\n"
+                    + "\n".join(f"- {m}" for m in inp.memories)
+                )
+                role_inner.append(f"{H_MEMORY}\n{mem_body}")
+                sizes["memory"] = len(role_inner[-1].encode("utf-8"))
+            if role_inner:
+                blocks.append(
+                    f'<role name="{inp.doc.display_name}" id="{inp.doc.id}" type="主角">\n'
+                    + "\n\n".join(role_inner)
+                    + "\n</role>"
+                )
+        else:
+            # 5 用户印象
+            add(H_IMPRESSION, inp.impression, "impression")
 
-        # 6 记忆召回
-        if inp.memories:
-            add(H_MEMORY,
-                "（以下为长期记忆召回，仅作背景参考，无需刻意提及，"
-                "更不要生硬复述；自然契合当前话题时融入即可，"
-                "无关或生硬时忽略）\n"
-                + "\n".join(f"- {m}" for m in inp.memories),
-                "memory")
+            # 6 记忆召回
+            if inp.memories:
+                add(H_MEMORY,
+                    "（以下为长期记忆召回，仅作背景参考，无需刻意提及，"
+                    "更不要生硬复述；自然契合当前话题时融入即可，"
+                    "无关或生硬时忽略）\n"
+                    + "\n".join(f"- {m}" for m in inp.memories),
+                    "memory")
 
         # 7 引用回溯 / 连发合并 / 本轮对象
         add(H_QUOTE, inp.quote_block, "quote")
@@ -239,7 +272,7 @@ class PromptAssembler:
             add("", build_identity_block(
                 display_name=inp.doc.display_name, tier=inp.tier,
                 tier_label=inp.tier_label, uid=inp.uid,
-                user_name=inp.user_name), "identity")
+                user_name=inp.user_name, yandere=yandere_active), "identity")
         # @ / 引用的协议说明（缺了它模型就会自己发明 `[@昵称]`）
         if getattr(inp, "marker_block", ""):
             add("", inp.marker_block, "markers")

@@ -310,6 +310,7 @@ def persona_pool_matrix(plugin: Any) -> dict:
                           "known": False})
     for m in insts:
         m.setdefault("known", True)
+    plugin.personas.sync_if_stale(min_interval_s=0.3)
     out = plugin._persona_pool.matrix(plugin.personas.all(), insts)
     out["default"] = plugin._default_inst
     out["defaults"] = {
@@ -367,6 +368,8 @@ def persona_pool_default(plugin: Any, inst: str, pid: str) -> dict:
 
 
 def build_personas(plugin: Any) -> dict:
+    plugin.personas.sync_if_stale()
+    store = getattr(plugin, "persona_voices", None)
     out = []
     for d in plugin.personas.all():
         out.append({
@@ -378,8 +381,31 @@ def build_personas(plugin: Any) -> dict:
             "sections": len(d.outline.all_nodes()) if d.outline else 0,
             "lore_extracted": bool(d.lore and d.lore.extracted),
             "tiers": sorted(d.tiers.keys()),
+            # 人格音色（TTS voice_id）。空 = 不发语音（见 core/persona_voices.py）
+            "voice": (store.get(d.id) if store is not None else ""),
         })
     return {"personas": out, "current": _current_id(plugin)}
+
+
+def set_persona_voice(plugin: Any, pid: str, voice: str) -> dict:
+    """写入/清除某人格的 TTS 音色。空串 = 清除（该人格不再发语音）。"""
+    store = getattr(plugin, "persona_voices", None)
+    if store is None:
+        raise RuntimeError("persona_voices 未初始化")
+    pid = str(pid or "").strip()
+    if not pid:
+        raise ValueError("persona id 不能为空")
+    if pid not in plugin.personas:
+        raise ValueError(f"未知人格：{pid}")
+    val = store.set(pid, voice)
+    try:
+        _lg = getattr(plugin, "logger", None)
+        if _lg is not None:
+            _lg.info(f"[chatcore_neo] 人格音色已更新 persona={pid!r} "
+                     f"voice={val or '（已清空，不发语音）'!r}")
+    except Exception:
+        pass
+    return {"id": pid, "voice": val, **build_personas(plugin)}
 
 
 def _current_id(plugin: Any) -> str:
@@ -396,17 +422,22 @@ def _current_id(plugin: Any) -> str:
 
 def build_persona(plugin: Any, pid: str) -> dict:
     """单个人格的详情：章节树、文件、体积、注入策略。"""
-    doc = plugin.personas.resolve(pid) if pid else None
+    doc = plugin.personas.sync_one(pid) if pid else None
     if doc is None:
         return {"error": f"找不到人格 {pid}"}
 
     nodes = []
     try:
+        src = getattr(doc.outline, "source", "") or ""
         for n in doc.outline.all_nodes():
             # SectionSpec 的字段是 `default_inject` / `description`；
             # OutlineNode 没有 `size`。旧写法用 getattr(..., "") 静默取空，
             # 于是页面上"注入策略"一列永远是空的。
             spec = getattr(n, "spec", None)
+            try:
+                content = n.full_text(src) if hasattr(n, "full_text") else ""
+            except Exception:
+                content = ""
             nodes.append({
                 "title": n.title, "level": n.level,
                 "inject": (getattr(spec, "default_inject", "")
@@ -414,6 +445,7 @@ def build_persona(plugin: Any, pid: str) -> dict:
                 "desc": getattr(spec, "description", "") if spec is not None else "",
                 "bytes": max(0, int(getattr(n, "body_end", 0) or 0)
                              - int(getattr(n, "body_start", 0) or 0)),
+                "content": content,
             })
     except Exception:
         pass
@@ -665,9 +697,10 @@ def _impression_index(plugin: Any) -> tuple[dict[str, dict], list[str]]:
         return idx, junk
     for f in d.glob("*.json"):
         stem = f.stem
-        uid = stem
+        # 文件名可能是 `用户`、`人格__用户` 或 `记忆键__人格__用户`，统一取末段 uid。
+        uid = stem.rsplit("__", 1)[-1] if "__" in stem else stem
         if not _is_spec_uid(uid):
-            m = _DIR_PRIV_RE.match(stem)
+            m = _DIR_PRIV_RE.match(uid)
             if not m or not _is_spec_uid(m.group(3)):
                 junk.append(stem)
                 continue
@@ -1055,7 +1088,15 @@ def set_impression(plugin: Any, uid: str, *, sfw: str | None = None,
             imp[k] = v
     if reset_count:
         imp["msg_count"] = 0
-    plugin.state.save_impression(uid, imp)
+    # 人工覆写要对「这个人 × 所有已存在的人格键」一起生效：
+    # 2026-11-30 起印象按人格各存一份，只写面板点开的那一份，别的对话
+    # 里读到的仍是旧内容，用户会以为没保存。
+    try:
+        keys = plugin.state.impression_all_keys(uid) or [uid]
+    except Exception:
+        keys = [uid]
+    for k in keys:
+        plugin.state.save_impression(k, imp)
     return build_impression(plugin, uid)
 
 
@@ -1089,12 +1130,19 @@ def build_stats(plugin: Any, inst: str = "") -> dict:
         grp = {}
         try:
             allg = plugin.groups.all_groups()
-            mine = [m for m in allg.values()
-                    if (m.get("instance") or "") in ("", i)]
+            # 跨实例组（2026-11-30）按"主实例是 i 或组里有 i 的成员"归属本实例，
+            # 否则 Cyrene 这边会显示 0 个组，用户以为自己的组没了。
+            def _mine(m: dict) -> bool:
+                if (m.get("instance") or "") in ("", i):
+                    return True
+                return i in (m.get("instances") or [])
+            mine = [m for m in allg.values() if _mine(m)]
             grp = {"groups": len(mine),
                    "members": sum(len(m.get("members") or []) for m in mine),
                    "path": str(getattr(plugin.groups, "path", "")),
-                   "total_groups": len(allg)}
+                   "total_groups": len(allg),
+                   "cross": sum(1 for m in allg.values()
+                                if len(m.get("instances") or []) > 1)}
         except Exception:
             pass
         out = {
@@ -1258,7 +1306,7 @@ def build_features(plugin: Any) -> list[dict]:
 def build_preview(plugin: Any, persona: str, *, is_private: bool = False,
                   msg_mode: int = 1, nsfw: bool | None = None) -> dict:
     """装配预览。`nsfw` 缺省取全局 `allow_erotic_content`，与实际注入保持一致。"""
-    doc = plugin.personas.resolve(persona) if persona else None
+    doc = plugin.personas.sync_one(persona) if persona else None
     if doc is None:
         docs = plugin.personas.all()
         doc = docs[0] if docs else None
@@ -1862,7 +1910,10 @@ def _session_persona_info(plugin: Any, umo: str) -> dict:
         "effective": cur_pid,
         "effective_name": cur_name,
         "group": group_name,
-        "locked": bool(group_name),
+        # 2026-11-30：组不再锁人格。`locked` 保留字段名（前端还在读），值恒 False；
+        # `follows_group` = 会话没自己的选择、正吃着组的默认人格。
+        "locked": False,
+        "follows_group": bool(group_name) and not override,
         "default": default_pid,
     }
 
@@ -1870,6 +1921,7 @@ def _session_persona_info(plugin: Any, umo: str) -> dict:
 def _session_persona_choices(plugin: Any) -> tuple[list[dict], dict[str, dict]]:
     """人格字典列表 + 每个实例的可用人格描述（同记忆组页口径）。"""
     try:
+        plugin.personas.sync_if_stale(min_interval_s=0.5)
         personas = [{"id": d.id, "name": d.display_name}
                     for d in plugin.personas.all()]
     except Exception:
@@ -1894,18 +1946,35 @@ def _session_persona_choices(plugin: Any) -> tuple[list[dict], dict[str, dict]]:
 
 
 def set_session_persona(plugin: Any, umo: str, pid: str) -> dict:
-    """设置/清除单个会话的人格覆盖（若该会话在记忆组中则拒绝修改）。"""
+    """设置/清除单个会话的人格覆盖。
+
+    2026-11-30 起**组内也能改了**：组人格只是新成员的默认值，会话自己的
+    选择优先（`_persona_for` 顺序已调）。以前这里会拒绝，理由同样是"组人格
+    优先级更高、改了等于改全组"—— 那个前提已经不成立。
+    """
     umo = str(umo or "").strip()
     pid = str(pid or "").strip()
     if not umo:
         raise ValueError("umo 不能为空")
 
     grp = getattr(plugin, "groups", None)
-    if grp is not None and grp.in_group(umo):
-        gname = grp.group_of(umo)
-        raise ValueError(
-            f"该会话已加入记忆组「{gname}」，已锁定单会话人格修改；"
-            "请到「记忆组」修改组人格或先将它移出该组")
+    group_name = ""
+    if grp is not None:
+        try:
+            if grp.in_group(umo):
+                group_name = grp.group_of(umo)
+        except Exception:
+            group_name = ""
+    if group_name:
+        # 组内改的只是本会话（组人格仍是别人的默认值）。这里只做一行留痕，
+        # 走插件自己的 logger（本模块没有模块级 logger，别直接调 logging）。
+        _lg = getattr(plugin, "logger", None)
+        if _lg is not None:
+            try:
+                _lg.info(f"[chatcore_neo] 组内会话改人格 umo={umo!r} "
+                         f"group={group_name!r} pid={pid!r}")
+            except Exception:
+                pass
 
     sp_map = getattr(plugin, "_session_persona", None) or getattr(
         getattr(plugin, "state", None), "session_persona", None)
@@ -2003,21 +2072,24 @@ def build_session_params(plugin: Any) -> dict:
 
 
 def set_session_params(plugin: Any, umo: str, values: dict) -> dict:
-    """写入某会话的发言参数覆盖（合法键合并；空覆盖 = 清除该会话）。"""
+    """写入某会话的发言参数覆盖（支持传 None/空串清除单个字段；全空 = 清除该会话）。"""
     from .session_params import normalize_override
     sp = _session_params_store(plugin)
     if sp is None:
         raise RuntimeError("会话参数存储未初始化")
     umo = str(umo)
-    v = normalize_override(values or {})
-    if not v:
-        # 空/全非法参数 = 清除该会话覆盖，恢复类型默认
-        sp.pop(umo, persist=False)
-        sp.save()
-        return build_session_params(plugin)
+    raw = values if isinstance(values, dict) else {}
+    v = normalize_override(raw)
     cur = dict(sp.get(umo) or {})
+    if "mode" in raw and "mode" not in v:
+        cur.pop("mode", None)
+    if "rules" in raw and "rules" not in v:
+        cur.pop("rules", None)
     cur.update(v)
-    sp.set(umo, cur, persist=False)
+    if not cur:
+        sp.pop(umo, persist=False)
+    else:
+        sp.set(umo, cur, persist=False)
     sp.save()
     return build_session_params(plugin)
 
@@ -2130,6 +2202,37 @@ def _instance_persona_ids(plugin: Any, inst: str) -> list[str]:
     return out
 
 
+def _group_persona_atoms(plugin: Any, group: str, meta: dict) -> dict:
+    """该组在**主实例**那份 memory.db 里，每个人格各存了多少条记忆。
+
+    键是 `atoms.umo`（= 记忆键 = 组名），人格是 `atoms.persona`。
+    只读打开；读不到就返回空 dict（页面退化成不显示，不影响别的功能）。
+    """
+    try:
+        import sqlite3
+        from . import paths as _p
+        home = str(meta.get("instance") or "") or str(meta.get("home") or "")
+        if not home:
+            insts = meta.get("instances") or []
+            home = str(insts[0]) if insts else ""
+        if not home:
+            return {}
+        db = _p.inst_memory_db(home)
+        if not db.exists():
+            return {}
+        con = sqlite3.connect("file:%s?mode=ro" % str(db).replace("\\", "/"),
+                              uri=True, timeout=1.0)
+        try:
+            rows = con.execute(
+                "select coalesce(persona,'') as p, count(*) from atoms"
+                " where umo=? group by p order by 2 desc", (group,)).fetchall()
+        finally:
+            con.close()
+        return {str(p or "").strip(): int(n) for p, n in rows}
+    except Exception:
+        return {}
+
+
 def build_groups(plugin: Any) -> dict:
     """人格组：组定义（含人格/副人格）+ 未归组会话 + 可选人格。"""
     g = plugin.groups
@@ -2151,6 +2254,23 @@ def build_groups(plugin: Any) -> dict:
                      "members": [u for u in (meta.get("members") or [])
                                  if str(u).split(":", 1)[0] not in orphan_insts]}
               for name, meta in groups.items()}
+    # 主实例（记忆落点）还在不在：不在的话组里的记忆是读不到的，
+    # 页面必须显式告警，否则用户只会看到"组还在、记忆空了"。
+    try:
+        alive = set(plugin._inst_store.live_ids())
+    except Exception:
+        alive = set()
+    for _name, _meta in groups.items():
+        _home = str(_meta.get("instance") or "")
+        _meta["home_alive"] = (not alive) or (not _home) or (_home in alive)
+    # 每个人格在这个组里存了多少条记忆（atoms.umo == 组名）。
+    # 2026-11-30 起"换人格 = 换到那个人格自己的记忆线"，页面上必须看得见
+    # 各人格各有多少条，否则切过去召回很少会以为库空了。
+    try:
+        for _name, _meta in groups.items():
+            _meta["persona_mem"] = _group_persona_atoms(plugin, _name, _meta)
+    except Exception:
+        pass
     real_all: list[str] = []
     labels: dict[str, str] = {}
     for dirname in plugin.state.sessions():
@@ -2166,6 +2286,7 @@ def build_groups(plugin: Any) -> dict:
     for u in grouped:
         labels.setdefault(u, session_label_parts(u, None, names, gnames)["label"])
     try:
+        plugin.personas.sync_if_stale(min_interval_s=0.5)
         personas = [{"id": d.id, "name": d.display_name}
                     for d in plugin.personas.all()]
     except Exception:
@@ -2189,8 +2310,17 @@ def build_groups(plugin: Any) -> dict:
                           "available": _instance_persona_ids(plugin, iid)})
     except Exception:
         pass
+    ungrouped = [u for u in real_all if u not in grouped]
+    # 每个会话当前的人格状态：组页的会话列表要直接给一行一个下拉框
+    # （2026-11-30 用户要求）。键 = umo，值同「会话设置」页的 persona 字段。
+    sess_persona: dict[str, dict] = {}
+    for _u in list(grouped) + list(ungrouped):
+        try:
+            sess_persona[_u] = _session_persona_info(plugin, _u)
+        except Exception:
+            continue
     return {"groups": groups, "stats": g.stats(),
-            "ungrouped": [u for u in real_all if u not in grouped],
+            "ungrouped": ungrouped, "sess_persona": sess_persona,
             "labels": labels, "personas": personas, "instances": insts}
 
 
@@ -2214,7 +2344,20 @@ def assign_group(plugin: Any, umos: Any, group: str) -> dict:
             plugin.apply_group_to_session(u)
         except Exception:
             pass
-    return {"added": added, **build_groups(plugin)}
+    home = ""
+    warn: list[str] = []
+    try:
+        home = plugin.groups.home_instance(str(group or "").strip())
+        insts = plugin.groups.instances_of(str(group or "").strip())
+        others = [i for i in insts if i and i != home]
+        if others:
+            warn.append(
+                f"组「{group}」的记忆落在主实例 {home or '-'}；"
+                f"{', '.join(others)} 的会话会读写 {home} 那份 memory.db")
+    except Exception:
+        pass
+    return {"added": added, "home": home, "warnings": warn,
+            **build_groups(plugin)}
 
 
 def remove_group(plugin: Any, umos: Any) -> dict:
@@ -2242,25 +2385,74 @@ def delete_group(plugin: Any, name: str) -> dict:
     return build_groups(plugin)
 
 
-def set_group_persona(plugin: Any, group: str, pid: str) -> dict:
-    """给组指定人格，并把组内成员立刻对齐。"""
+def set_group_persona(plugin: Any, group: str, pid: str,
+                      force: bool = False) -> dict:
+    """给组指定**默认人格**，并把没有自己选择的成员补上种子。
+
+    2026-11-30 改口径：组人格从「全组覆盖」降为「新成员默认值」。所以：
+
+    * `force=False`（默认）：只改组字段 + 给**还没有自己人格**的成员补种子，
+      有自己选择的成员一律不动（这就是"我只是想改默认值"的正常预期）；
+    * `force=True`：把全组每个会话的个人选择都覆盖成这个值（旧的"换整组"
+      能力，页面上的「应用到全组」按钮走这条）。
+
+    跨实例组要按**每个成员实例**判授权：主实例有授权不代表别的实例也有；
+    只有全都没有授权时才拒绝，部分没有就照常设、逐个成员应用时跳过。
+    """
     group = str(group or "").strip()
     pid = str(pid or "").strip()
+    warn: list[str] = []
     if pid:
         if pid not in plugin.personas:
             raise ValueError(f"未知人格：{pid}")
         meta = plugin.groups.meta(group)
-        inst = str(meta.get("instance") or "")
         pool = getattr(plugin, "_persona_pool", None)
-        if pool is not None and inst and not pool.is_available(inst, pid):
-            raise ValueError(f"人格 {pid} 未授权给实例 {inst}，请先在「人格分配」里授权")
+        insts = [str(meta.get("instance") or "")]
+        insts += [str(i) for i in (meta.get("instances") or [])]
+        insts = [i for i in dict.fromkeys(insts) if i]
+        if pool is not None and insts:
+            ok = [i for i in insts if _pool_ok(pool, i, pid)]
+            if not ok:
+                raise ValueError(
+                    f"人格 {pid} 未授权给该组的任何实例（{', '.join(insts)}），"
+                    "请先在「人格分配」里授权")
+            miss = [i for i in insts if i not in ok]
+            if miss:
+                warn.append(
+                    f"人格 {pid} 未授权给实例 {', '.join(miss)}，"
+                    "这些实例的会话会跳过应用（名片与切换提醒不改）")
     plugin.groups.set_persona(group, pid)
+    seeded = forced = 0
     for u in plugin.groups.members(group):
         try:
+            if force and pid:
+                doc = plugin.personas.get(pid)
+                if doc is not None and plugin._persona_ok(u, doc):
+                    plugin._session_persona.set(u, pid)
+                    plugin._persona_switch_notice[u] = (
+                        f"人格已切换：你现在扮演的是「{doc.display_name}」"
+                        f"（id: {doc.id}）。从现在起请彻底以新角色的身份、"
+                        "口吻、称呼体系回应，不要再用旧角色的自称或人名。")
+                    plugin._spawn(plugin._set_group_card(u, doc))
+                    forced += 1
+                continue
+            had = getattr(plugin, "_session_persona", None)
+            own = str((had.get(u) if had is not None else "") or "").strip()
             plugin.apply_group_to_session(u)
+            if not own:
+                seeded += 1
         except Exception:
             pass
-    return {"group": group, **build_groups(plugin)}
+    return {"group": group, "warnings": warn, "force": bool(force),
+            "seeded": seeded, "forced": forced, **build_groups(plugin)}
+
+
+def _pool_ok(pool: Any, inst: str, pid: str) -> bool:
+    """人格是否授权给该实例；池子报错时按放行处理（不因池子异常挡住整个操作）。"""
+    try:
+        return bool(pool.is_available(inst, pid))
+    except Exception:
+        return True
 
 
 def set_group_costars(plugin: Any, group: str, pids: Any) -> dict:
@@ -2459,6 +2651,20 @@ def set_config(plugin: Any, values: dict, inst: str = "") -> dict:
         except ValueError as e:
             raise ValueError(f"{k}: {e}")
         applied.append(k)
+    # 流式与 TTS 互斥（2026-11-30 用户要求）：开流式就不允许 TTS 保持开启。
+    # 这里只兜底一次 —— 前端已经把 TTS 项隐藏、并在切到流式时把开关拨掉，
+    # 但配置还可能从别的入口（模板、直接改文件、别处 API）进来。
+    forced: list[str] = []
+    try:
+        if bool(cfg.get("enable_streaming", False)) and bool(cfg.get("enable_tts", False)):
+            cfg["enable_tts"] = False
+            forced.append("enable_tts")
+            _lg = getattr(plugin, "logger", None)
+            if _lg is not None:
+                _lg.info("[chatcore_neo] 已开启流式传输 → 自动关闭 TTS（两者互斥，"
+                         "同一轮里既分段又合成会把时序打乱）")
+    except Exception:
+        pass
     try:
         cfg.save_config()
     except Exception as e:
@@ -2470,7 +2676,7 @@ def set_config(plugin: Any, values: dict, inst: str = "") -> dict:
             synced = r.get("synced") or []
     except Exception as e:
         synced = [f"sync 失败: {e!r}"]
-    return {"applied": applied, "synced": synced,
+    return {"applied": applied, "synced": synced, "forced": forced,
             **build_config(plugin, cfg, inst)}
 
 
@@ -3260,7 +3466,8 @@ def register(plugin: Any) -> list[str]:
         d = await _payload(payload)
         group = str(d.get("group", ""))
         res = await _wrap(lambda: set_group_persona(
-            plugin, group, str(d.get("persona", ""))))
+            plugin, group, str(d.get("persona", "")),
+            force=bool(d.get("force"))))
         if res.get("ok") and callable(getattr(plugin, "_sync_session_persona_context", None)):
             try:
                 for u in plugin.groups.members(group):
@@ -3482,6 +3689,12 @@ def register(plugin: Any) -> list[str]:
             plugin.end_inst(tok)
 
     add("/personas", personas, ["GET"], "人格列表与当前人格")
+    async def persona_voice_set(payload: dict | None = None):
+        d = await _payload(payload)
+        return await _wrap(lambda: set_persona_voice(
+            plugin, str(d.get("pid", "")), str(d.get("voice", ""))))
+    add("/personas/voice", persona_voice_set, ["POST"],
+        "设置/清除某人格的 TTS 音色（空 = 不发语音）")
     add("/persona", persona, ["GET"], "单个人格详情（章节树/文件/注入策略）")
     add("/characters", characters, ["GET"], "角色名/外号库（含简介与是否对应人格）")
     add("/characters/set", characters_set, ["POST"], "新增/更新角色及其外号")

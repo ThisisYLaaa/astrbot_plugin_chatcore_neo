@@ -4,7 +4,7 @@ ChatCore Neo 的人格提示词装配依赖 AstrBot 的技能树 `<data>/skills/
 各 `func_*` 技能、以及 `_worlds/` 世界观卡。这些**因人格而异**，不是插件代码的一部分，
 所以没有打进插件本体、也不会在安装时自动启用。
 
-本目录只提供**日常（SFW）聊天能直接用的那部分**：框架块 + 私信格式规范。
+本目录只提供**日常（SFW）聊天能直接用的那部分**：框架块（含通用行为、风格、格式、场景、状态与病娇执念滤镜）。
 **NSFW 相关的规范与技能一律不提供，由使用者自己写**（见文末清单）。
 
 ## 怎么用
@@ -32,6 +32,7 @@ Copy-Item "$src\_pfm_framework" $dst -Recurse -Force      # 框架块（必须�
 | `_pfm_framework/format/narrative.md`、`narrative_group.md`、`common.md` | 剧情向格式：括号怎么写、群聊剧情、共用 |
 | `_pfm_framework/scene/private.md`、`private_phone.md`、`group.md`、`group_narrative.md` | 私聊 / 私聊电话 / 群聊 / 群聊剧情四种场景 |
 | `_pfm_framework/state/common.md` | 【当前状态】块怎么用 |
+| `_pfm_framework/yandere.md` | 病娇执念模式（`/yandere`）共享折射滤镜（仅对特权用户 Tier 1 生效） |
 
 > 分段由插件自己负责（`core/stream.py` / `core/output.py` 按标点与长度切），**不需要任何分段标记，
 > 也不需要额外的「私信格式」技能**。私信想输出长一点，直接在人格或 `scene/private.md` 里写就行。

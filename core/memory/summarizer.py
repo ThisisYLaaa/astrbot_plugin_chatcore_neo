@@ -167,11 +167,14 @@ class MemorySummarizer:
 
     async def consolidate(self, window_text: str,
                           participants: list[dict] | None = None,
-                          umo: str = "", persona: str = "") -> dict:
+                          umo: str = "", persona: str = "",
+                          self_name: str = "") -> dict:
         """返回固化结果字典（永不为 None，失败走降级）。
 
         `persona`：角色身份描述（如「你扮演的角色是星绘……」），
         让总结以所扮演角色的第一人称落笔；为空时退化为通用口吻。
+        `self_name`：多人同台时明确指出「你是记录里的哪一个角色」，
+        使模型把 `{self_name}：` 当作本人、其余名字当作同场其他人。
         """
         text = (window_text or "").strip()
         if not text:
@@ -193,6 +196,13 @@ class MemorySummarizer:
             user = ""
             if persona:
                 user += f"{persona}\n\n"
+            if self_name:
+                user += (
+                    f"你是这段多人对话记录中的「{self_name}」。记录中以"
+                    f"「{self_name}：」开头的是你本人的发言，其余角色名是同场其他人。\n"
+                    f"请严格站在「{self_name}」的第一人称视角，把这段经历转述为"
+                    "你自己的记忆（别人定下的约定或事件你也能记住，但要分清是别人做的还是你做的）。\n\n"
+                )
             user += (f"【对话记录】\n{text[:cap]}\n\n"
                      "请输出 JSON 对象：")
             resp = await asyncio.wait_for(

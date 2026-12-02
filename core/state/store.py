@@ -139,13 +139,67 @@ class StateStore:
         return self.root / "_impressions" / f"{safe_segment(uid)}.json"
 
     def load_impression(self, uid: str) -> dict[str, Any]:
-        p = self.impression_path(uid)
+        """读印象。键可以是 `人格__用户`（新）或纯用户 id（旧）。
+
+        2026-11-30 起印象按「人格 × 用户」存（`sr_cyrene__100000001`），
+        否则同一个人跟两个人格聊完，两边的印象会糊成一份。
+        读的时候**带回落**：人格专属文件还没有 → 退到旧的纯 uid 文件，
+        所以历史印象不会突然消失（下次总结会写进人格专属那份）。
+        """
+        for key in self.impression_keys(uid):
+            p = self.impression_path(key)
+            try:
+                raw = p.read_text(encoding="utf-8").strip()
+            except Exception:
+                continue
+            try:
+                d = json.loads(raw) if raw else {}
+            except Exception:
+                continue
+            if isinstance(d, dict) and d:
+                return d
+        return {}
+
+    @staticmethod
+    def impression_keys(uid: str) -> list[str]:
+        """印象键的查找顺序：
+
+        * `mem_key__pid__base`（三段，会话/记忆组严格隔离）→ 只查自己，不回落；
+        * `pid__base`（两段，历史兼容）→ `[pid__base, base]`；
+        * `base`（一段）→ `[base]`。
+        """
+        key = str(uid or "")
+        if not key:
+            return []
+        if key.count("__") >= 2:
+            return [key]
+        out = [key]
+        if "__" in key:
+            base = key.split("__", 1)[1]
+            if base and base != key:
+                out.append(base)
+        return out
+
+    def impression_all_keys(self, uid: str) -> list[str]:
+        """同一个用户在磁盘上**已经存在**的全部印象键（含各会话/人格那几份）。
+
+        「人工覆写」是主人的意志：管理页改一次印象，应当对这个会话、所有人格、
+        以及旧的通用键一起生效 —— 否则面板里改完，真正在说话的那份
+        人格文件根本没变，用户会以为没保存。
+        """
+        key = str(uid or "")
+        if not key:
+            return []
+        base = key.rsplit("__", 1)[-1] if "__" in key else key
+        out = [key]
         try:
-            raw = p.read_text(encoding="utf-8").strip()
-            d = json.loads(raw) if raw else {}
-            return d if isinstance(d, dict) else {}
+            stems = [p.stem for p in (self.root / "_impressions").glob("*.json")]
         except Exception:
-            return {}
+            stems = []
+        for s in stems:
+            if s != key and (s == base or s.endswith("__" + base)):
+                out.append(s)
+        return out
 
     def save_impression(self, uid: str, data: dict[str, Any]) -> None:
         p = self.impression_path(uid)
@@ -209,10 +263,10 @@ class Privilege:
     """
 
     def __init__(self, uid_of: Any = None, uid: str = "") -> None:
-        # 旧写法 `Privilege(["179778575"])` 在新语义下会**静默失效**：列表不可
+        # 旧写法 `Privilege(["100000001"])` 在新语义下会**静默失效**：列表不可
         # 调用 → `_uid_of=None` → 谁也拿不到特权。实测把一个测试模块的相关断言
         # 整片变成空转（测试全绿但什么都没验）。这里直接报错，让写错的地方
-        # 当场暴露；`Privilege("179778575")` 这种位置传固定 uid 仍兼容。
+        # 当场暴露；`Privilege("100000001")` 这种位置传固定 uid 仍兼容。
         if uid_of is not None and not callable(uid_of):
             if isinstance(uid_of, str):
                 uid = uid or uid_of

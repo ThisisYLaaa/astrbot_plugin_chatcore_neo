@@ -385,14 +385,34 @@ def fix_literal_mentions(text: str, *, uid: str = "",
 # ---------------------------------------------------------------- 切分
 
 def _sentences(text: str) -> list:
-    """按句末标点切成"句子"（标点跟在句尾）。换行也算句末。"""
+    """按句末标点切成"句子"（标点跟在句尾）。换行也算句末。
+
+    **连续标点不许在中间断**（2026-11-30 修）：
+    `……` / `！！！！` / `♪♪` / `~~~` 是一个整体，代表语气，不是四个句子。
+    旧实现逐字符判断，`他笑了一声……` 会被切成 `…`、`…` 两段；靠 `split_raw`
+    的 min_len 合并只是碰巧救回来 —— 一旦前一段已经接近 `max_len`，
+    合并失败，用户就会收到一条只有 `……` 的消息。
+    """
     out: list = []
     buf = ""
-    for ch in text or "":
+    s = text or ""
+    n = len(s)
+    for i, ch in enumerate(s):
         buf += ch
-        if ch in _SENT_END:
-            out.append(buf)
+        if ch not in _SENT_END:
+            continue
+        # 后面还是句末标点（且不是换行）→ 同一个标点串，继续攒
+        nxt = s[i + 1] if i + 1 < n else ""
+        if nxt and nxt in _SENT_END and ch != "\n" and nxt != "\n":
+            continue
+        # 纯空白/纯换行的"句子"并回上一条：换行只是段落边界，
+        # 单独成条会变成一条空消息（旧行为）。
+        if not buf.strip() and out:
+            out[-1] += buf
             buf = ""
+            continue
+        out.append(buf)
+        buf = ""
     if buf:
         out.append(buf)
     return out
@@ -582,6 +602,78 @@ def normalize_speaker_segments(segs: list, names) -> list:
     if pending:
         out.append(pending)
     return [s for s in out if s]
+
+
+def split_reply_by_speaker(text: str, name_to_pid: dict[str, str],
+                           default_pid: str = "") -> dict[str, str]:
+    """按【角色名】把多人格同台输出拆成 `{persona_id: 台词文本}`。
+
+    * 首个名牌前的旁白（若有）或完全无名牌的整段回复，归入 `default_pid`；
+    * 每个角色多次交替发言会按出现顺序拼回该角色名下；
+    * 只保留非空发言的 `persona_id`。
+    """
+    src = (text or "").strip()
+    if not src:
+        return {}
+    clean_map = {str(k).strip(): str(v).strip()
+                 for k, v in (name_to_pid or {}).items()
+                 if str(k or "").strip() and str(v or "").strip()}
+    rx = speaker_header_re(list(clean_map.keys()))
+    if rx is None:
+        return {default_pid: src} if default_pid else {}
+
+    buckets: dict[str, list[str]] = {}
+    pos = 0
+    cur_pid = default_pid
+    matched_any = False
+    for m in rx.finditer(src):
+        matched_any = True
+        chunk = src[pos:m.start()].strip()
+        if chunk and cur_pid:
+            buckets.setdefault(cur_pid, []).append(chunk)
+        raw_hdr = m.group(0).strip()
+        # 剥掉外层【】或[]和两侧空白，匹配说话人
+        name = raw_hdr.strip("【】[] \t")
+        cur_pid = clean_map.get(name) or default_pid
+        pos = m.end()
+
+    tail = src[pos:].strip()
+    if tail and cur_pid:
+        buckets.setdefault(cur_pid, []).append(tail)
+
+    if not matched_any and default_pid:
+        return {default_pid: src}
+    return {pid: "\n".join(parts).strip()
+            for pid, parts in buckets.items()
+            if "\n".join(parts).strip()}
+
+
+def format_speaker_transcript(text: str, names,
+                              main_name: str = "") -> str:
+    """把含 `【角色名】` 的同台回复整理成 `角色名：内容` 现场记录（供记忆总结用）。"""
+    src = (text or "").strip()
+    if not src:
+        return ""
+    rx = speaker_header_re(names)
+    if rx is None:
+        return f"{main_name}：{src}" if main_name else src
+    lines: list[str] = []
+    pos = 0
+    cur_name = main_name or "角色"
+    matched_any = False
+    for m in rx.finditer(src):
+        matched_any = True
+        chunk = src[pos:m.start()].strip()
+        if chunk:
+            lines.append(f"{cur_name}：{chunk}")
+        cur_name = m.group(0).strip().strip("【】[] \t") or cur_name
+        pos = m.end()
+    tail = src[pos:].strip()
+    if tail:
+        lines.append(f"{cur_name}：{tail}")
+    if not matched_any:
+        return f"{main_name}：{src}" if main_name else src
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------- 撤回守卫

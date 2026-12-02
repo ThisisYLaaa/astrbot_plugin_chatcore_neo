@@ -118,22 +118,34 @@ def msg_similarity_label(log: list[dict], user_msg: str) -> str:
 
 # ---------------------------------------------------------------- 内心描摹
 
-def affection_feel(aff: int, tier: str = "intimate") -> str:
+def affection_feel(aff: int, tier: str = "intimate", *,
+                   yandere: bool = False) -> str:
     """好感度 → 内心描摹。tier 分档决定用词（与旧实现逐句一致）。
 
     普通档刻意去掉依赖感/占有欲表述 —— 否则普通群友也会被当成恋人。
+    `yandere=True`（仅 Tier 1）时切换为沉重执念视角。
     """
     t2 = str(tier) in ("2", "friend")
     if t2:
         if aff >= 90:
-            return "挺熟络的，算是个聊得来的朋友"
+            return "很合得来的好朋友，相处起来特别轻松开心"
         if aff >= 80:
-            return "印象不错，愿意多聊聊"
+            return "挺熟络的朋友，很愿意多聊聊、开开玩笑"
         if aff >= 50:
-            return "普通朋友，客客气气"
+            return "关系不错的朋友，聊起天来轻松自然"
         if aff >= 30:
-            return "不太熟，话不多"
-        return "不太熟，爱答不理"
+            return "认识的朋友，态度友好、愿意搭话"
+        return "还不太熟，礼貌但保持一点距离"
+    if yandere:
+        if aff >= 90:
+            return "执念深得快溢出来，满脑子只想把ta锁在身边、只许看着自己"
+        if aff >= 80:
+            return "死死盯住ta不放，绝不允许ta的视线从自己身上移开"
+        if aff >= 50:
+            return "心里沉甸甸地记挂着ta，占有欲一直暗暗翻涌，只想把ta留在只有自己看得到的地方"
+        if aff >= 30:
+            return "越克制越放不下，满心都是把ta拽回自己视野里的执念"
+        return "哪怕嘴上别扭或气氛发沉，也绝不允许ta离开或被别人抢走"
     if aff >= 90:
         return "超喜欢的，有点依赖感"
     if aff >= 80:
@@ -236,6 +248,7 @@ def build_inject_text(
     nsfw_enabled: bool | None = None,
     proactive: bool = False,
     msg_mode: int = 0,
+    yandere: bool = False,
 ) -> str:
     """生成每轮的动态注入文本。`state` 为 MemberState。
 
@@ -278,7 +291,7 @@ def build_inject_text(
     if nsfw_enabled is not None:
         allow_ero = bool(nsfw_enabled)
 
-    aff_feel = affection_feel(state.affection, tier) if enable_aff else ""
+    aff_feel = affection_feel(state.affection, tier, yandere=yandere) if enable_aff else ""
     lewd_feel = (lewdness_feel(state.lewdness) if (enable_lew and allow_ero)
                  else "身体没什么特别的感觉")
     dep_feel = depravity_feel(state.depravity) if enable_lew else ""
@@ -361,20 +374,28 @@ def build_inject_text(
 # ---------------------------------------------------------------- 身份确认
 
 def build_identity_block(*, display_name: str, tier: str, tier_label: str,
-                         uid: str, user_name: str = "") -> str:
+                         uid: str, user_name: str = "",
+                         yandere: bool = False) -> str:
     """群聊里"本轮该面对谁"的身份强调。
 
     旧实现踩过的坑：群段只陈述了 ID/昵称，没强调"现在该面对谁"，
     于是模型会把普通成员误当成引航者/主人。这里由**代码层直接陈述**
     等级边界，不要求模型自己识别身份。
     """
-    who = f"{user_name}（{uid}）" if user_name else f"（{uid}）"
+    who = f"{user_name}（{uid}）" if user_name else (f"（{uid}）")
     # 护栏：昵称若长得像一句话（如"睡觉浪费时间喵，别睡了喵"），模型容易
     # 把它误读成对方说过的话（实测：对方只发图片时，模型把 Nickname 当发言引用）。
     if user_name:
         who += "【{user_name} 是此人的昵称，不是 ta 说过的话】".format(
             user_name=user_name)
     if str(tier) in ("1", "intimate"):
+        if yandere:
+            return (
+                f"# 本轮对话对象\n"
+                f"你现在正在回复 {who}。"
+                f"这是你唯一执着占有的人（等级 1），可以当着群里众人的面"
+                f"流露病态执念与占有欲，不准别人抢走ta。\n"
+            )
         rel = f"{tier_label or '重要人物'}"
         return (f"# 本轮对话对象\n"
                 f"你现在正在回复 {who}。"
@@ -383,7 +404,8 @@ def build_identity_block(*, display_name: str, tier: str, tier_label: str,
     return (f"# 本轮对话对象\n"
             f"你现在正在回复 {who}。"
             f"这个人**不是**你的{tier_label or '重要人物'}，"
-            f"只是一名普通群友：不要使用专属称谓、不要撒娇独占、"
+            f"只是一名普通群友——可以像关系不错的朋友一样热情接话、轻松玩笑和关心日常，"
+            f"但亲近度远不如{tier_label or '重要人物'}：不要使用专属称谓、不要撒娇独占、"
             f"不要把他当成{tier_label or '重要人物'}。\n")
 
 
