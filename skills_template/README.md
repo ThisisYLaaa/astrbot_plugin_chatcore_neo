@@ -43,6 +43,7 @@ Copy-Item "$src\_pfm_framework" $dst -Recurse -Force      # 框架块（必须�
 
 | 需要自建 | 说明 |
 |---|---|
+| `_pfm_framework/nsfw/gate.md` | 日常对话下的轻量 NSFW 守卫（可选；缺失时自动回退全量规范） |
 | `_pfm_framework/nsfw/core_private.md` | 括号版核心规范（私聊） |
 | `_pfm_framework/nsfw/core_nobracket.md` | 非括号版核心规范 |
 | `_pfm_framework/nsfw/policy_private.md` | 私聊策略补充 |

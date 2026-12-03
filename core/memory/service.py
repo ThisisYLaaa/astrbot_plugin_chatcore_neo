@@ -27,6 +27,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import re
 import time
@@ -40,7 +41,45 @@ from .embedder import Embedder
 from .hygiene import scrub_refusal_claims
 from .retrieval import DualRouteRetriever, RouteHit, asks_about_past
 from .store import MemoryStore, cosine
-from .summarizer import MemorySummarizer
+from .summarizer import MemorySummarizer, clean_chat_markers
+
+_DEGRADED_SPEAKER_RE = re.compile(
+    r"^(★[^：\n]{1,20}☆|bot|Bot|BOT|[^\s：:]{1,12})\s*[：:]")
+
+
+def is_degraded_atom(atom_or_meta: Any) -> bool:
+    """判断一条记忆原子是否处于「降级未量化」状态（含旧库漏记 degraded 标志的条目）。"""
+    if isinstance(atom_or_meta, dict):
+        md = atom_or_meta
+        text = str(md.get("summary") or "")
+    else:
+        md = getattr(atom_or_meta, "metadata", None) or {}
+        text = str(getattr(atom_or_meta, "text", "") or "")
+    if not isinstance(md, dict):
+        md = {}
+    if md.get("manual"):
+        return False
+    if md.get("degraded") is True:
+        return True
+    topics = md.get("topics") or []
+    if topics:
+        return False
+    if "\nbot：" in text or "\n- bot：" in text or text.startswith("bot："):
+        return True
+    facts = [str(f or "").strip() for f in (md.get("key_facts") or [])
+             if str(f or "").strip()]
+    summary = str(meta_summary := (md.get("summary") or "")).strip()
+    if len(facts) < 2 and "\n" not in summary:
+        return False
+    if not facts or not summary:
+        return False
+    speakerish = sum(1 for f in facts if _DEGRADED_SPEAKER_RE.match(f))
+    if speakerish < max(1, len(facts) - 1):
+        return False
+    head = facts[0].replace("\n", " ").strip()
+    s_head = summary.replace("\n", " ").strip()
+    return bool(head) and (s_head.startswith(head[:40])
+                           or head.startswith(s_head[:40]))
 
 PENDING_PATH = "memory/_pending.json"
 
@@ -179,7 +218,7 @@ class MemoryService:
     # ------------------------------------------------------------ 写入
     def note_turn(self, key: str, user_msg: str, reply: str,
                   *, persona: str = "", uid: str = "",
-                  user_name: str = "",
+                  user_name: str = "", tier: str = "",
                   personas: list[str] | None = None,
                   speaker_reply: str = "") -> int:
         """把一轮对话记进待固化缓冲，返回缓冲轮数。
@@ -212,6 +251,8 @@ class MemoryService:
             "user_name": str(user_name or ""),
             "persona": str(persona or ""),
         }
+        if tier and str(tier).strip():
+            entry["tier"] = str(tier).strip()
         clean_ps = [str(p).strip() for p in (personas or []) if str(p).strip()]
         if clean_ps:
             entry["personas"] = list(dict.fromkeys(clean_ps))
@@ -249,18 +290,31 @@ class MemoryService:
         turns = max(1, self._int_cfg("memory_consolidate_turns", 10))
         return n >= turns
 
-    def _window_text(self, turns: list[dict], self_name: str = "") -> str:
+    def _window_text(self, turns: list[dict], self_name: str = "",
+                     tier_role: str = "",
+                     tier1_uids: set[str] | None = None) -> str:
         lines = []
         has_multi = any(bool(t.get("speaker_reply")) for t in turns)
         bot_prefix = f"{self_name}：" if (has_multi and self_name) else "bot："
+        t1_set = tier1_uids or set()
+        role = (tier_role or "").strip()
         for t in turns:
-            who = t.get("user_name") or t.get("uid") or "用户"
+            t_tier = str(t.get("tier") or "")
+            t_uid = str(t.get("uid") or "")
+            is_t1 = (t_tier in ("1", "intimate")) or (bool(t1_set) and t_uid in t1_set)
+            who = role if (is_t1 and role) else (t.get("user_name") or t_uid or "用户")
             if t.get("user"):
-                lines.append(f"{who}：{t['user']}")
+                u_txt = clean_chat_markers(t["user"])
+                if u_txt:
+                    lines.append(f"{who}：{u_txt}")
             if t.get("speaker_reply"):
-                lines.append(t["speaker_reply"])
+                sr_txt = clean_chat_markers(t["speaker_reply"])
+                if sr_txt:
+                    lines.append(sr_txt)
             elif t.get("reply"):
-                lines.append(f"{bot_prefix}{t['reply']}")
+                r_txt = clean_chat_markers(t["reply"])
+                if r_txt:
+                    lines.append(f"{bot_prefix}{r_txt}")
         return "\n".join(lines)
 
     def _participants(self, turns: list[dict]) -> list[dict]:
@@ -310,15 +364,56 @@ class MemoryService:
         self._pending_dirty = True
         self._save_pending()
 
+    def _summarizer_kwargs(self, *, persona_desc: str = "",
+                           self_name: str = "", tier_role: str = "",
+                           tier1_names: Any = None) -> dict[str, Any]:
+        """按 summarizer.consolidate 签名安全拼装可选参数，兼容测试桩。"""
+        kw: dict[str, Any] = {}
+        try:
+            sig = inspect.signature(self.summarizer.consolidate)
+            params = sig.parameters
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD
+                            for p in params.values())
+        except (TypeError, ValueError):
+            params, has_varkw = {}, False
+        clean_nicks = list(dict.fromkeys(
+            str(x).strip() for x in (tier1_names or ()) if str(x).strip()
+        ))
+        for k, v in (("persona", persona_desc), ("self_name", self_name),
+                     ("tier_role", tier_role), ("tier1_names", clean_nicks)):
+            if v and (has_varkw or k in params):
+                kw[k] = v
+        return kw
+
+    @staticmethod
+    def _scrub_consolidation(result: dict, fallback_text: str) -> tuple[str, list[str], str, int]:
+        """清洗摘要与 key_facts 中的拒答声明，返回 (summary, facts, doc_text, scrubbed_count)。"""
+        summary = str(result.get("summary") or fallback_text[:300])
+        summary, sd = scrub_refusal_claims(summary)
+        facts: list[str] = []
+        raw_facts = result.get("key_facts") or []
+        for f in raw_facts:
+            fc, _ = scrub_refusal_claims(str(f))
+            if fc.strip():
+                facts.append(fc.strip())
+        scrubbed = 1 if (sd or len(facts) < len(raw_facts)) else 0
+        doc_text = summary
+        if facts:
+            doc_text += "\n" + "\n".join(f"- {f}" for f in facts)
+        return summary, facts, doc_text, scrubbed
+
     async def consolidate(self, key: str, *, session_id: str = "",
                           persona_id: str = "",
                           umo: str = "", persona_desc: str = "",
-                          self_name: str = "") -> dict | None:
+                          self_name: str = "", tier_role: str = "",
+                          tier1_uids: Any = None) -> dict | None:
         """把缓冲里的一窗对话固化成一条记忆 + 一拍图谱。
 
         `persona_desc`：角色身份描述，透传给总结代理，
         让记忆以所扮演角色的第一人称落笔；为空则用通用口吻。
         `self_name`：多人同台时指定「我是记录中的哪个角色名」。
+        `tier_role`：人格对核心对话对象（Tier 1）在世界观中的称谓（如「管理员」）。
+        `tier1_uids`：Tier 1 用户的 uid 集合，用于把窗口中对应的 QQ 昵称替换为 `tier_role`。
         """
         all_turns = self._pending.get(key) or []
         if not all_turns:
@@ -344,34 +439,34 @@ class MemoryService:
             # 固化前先洗窗口文本：总结器**看不到**拒答，就不会把它写成
             # "我立的规矩"（2026-11-20：正是这条链路把"幼态色图不接"
             # 写成了 importance 0.85 的记忆，之后每轮召回都在加固它）。
+            t1_set = {str(x).strip() for x in (tier1_uids or ()) if str(x).strip()}
             text = scrub_refusal_claims(
-                self._window_text(turns, self_name=self_name))[0]
+                self._window_text(turns, self_name=self_name,
+                                  tier_role=tier_role, tier1_uids=t1_set))[0]
             if not text.strip():
                 return None
-            kw: dict[str, Any] = {}
-            if persona_desc:
-                kw["persona"] = persona_desc
-            if self_name and any(bool(t.get("speaker_reply")) for t in turns):
-                kw["self_name"] = self_name
+            sn = self_name if (self_name and any(bool(t.get("speaker_reply")) for t in turns)) else ""
+            t1_nicks = [
+                str(t.get("user_name") or "").strip()
+                for t in turns
+                if t.get("user_name") and (
+                    str(t.get("tier") or "") in ("1", "intimate")
+                    or (t1_set and str(t.get("uid") or "") in t1_set)
+                )
+            ]
+            kw = self._summarizer_kwargs(
+                persona_desc=persona_desc, self_name=sn, tier_role=tier_role,
+                tier1_names=t1_nicks)
             result = await self.summarizer.consolidate(
                 text, self._participants(turns), umo=umo or key, **kw)
-            if result.get("degraded"):
+            degraded = bool(result.get("degraded"))
+            if degraded:
                 self.stats_counters["degraded"] += 1
 
-            summary = str(result.get("summary") or text[:300])
-            summary, _sd = scrub_refusal_claims(summary)
-            # 文档正文：summary + 关键事实（比裸 summary 更好召回）
-            facts = []
-            for f in (result.get("key_facts") or []):
-                _f, _d = scrub_refusal_claims(str(f))
-                if _f.strip():
-                    facts.append(_f.strip())
-            if _sd or len(facts) < len(result.get("key_facts") or []):
+            summary, facts, doc_text, scrubbed = self._scrub_consolidation(result, text)
+            if scrubbed:
                 self.stats_counters["refusal_scrubbed"] = int(
                     self.stats_counters.get("refusal_scrubbed", 0)) + 1
-            doc_text = summary
-            if facts:
-                doc_text += "\n" + "\n".join(f"- {f}" for f in facts)
 
             # 记下本轮说话人：不记的话 `recall_texts(uid=...)` 的过滤永不生效
             _uids = sorted({str(t.get("uid") or "") for t in turns
@@ -381,7 +476,7 @@ class MemoryService:
             kind = str(result.get("kind") or "document").strip().lower()
             if kind not in ("document", "dialog", "fact", "preference"):
                 kind = "document"
-            meta = {
+            meta: dict[str, Any] = {
                 "uids": _uids,
                 "summary": summary,
                 "topics": list(result.get("topics") or []),
@@ -397,7 +492,11 @@ class MemoryService:
                 "canonical_summary": summary,
                 "turns": len(turns),
                 "source_window": [t.get("ts") for t in turns],
+                "degraded": degraded,
             }
+            if degraded:
+                cap = self._int_cfg("memory_summary_max_chars", 4000)
+                meta["degraded_source"] = text[:cap] if cap > 0 else text
 
             vec = await self.embedder.embed(doc_text)
             if vec:
@@ -924,6 +1023,8 @@ class MemoryService:
         atom.metadata["summary"] = new_text
         atom.metadata["canonical_summary"] = new_text
         atom.metadata["key_facts"] = [new_text]
+        atom.metadata["degraded"] = False
+        atom.metadata.pop("degraded_source", None)
         atom.metadata["manual_edit"] = True
         atom.metadata["edited_at"] = time.time()
         self.store.touch(key, atom)
@@ -940,6 +1041,104 @@ class MemoryService:
                     pass
         self.stats_counters["edited"] += 1
         return {"id": atom.id, "text": atom.text, "graph_dropped": dropped}
+
+    async def refix_atom(self, key: str, atom_id: str, *, umo: str = "",
+                         persona_desc: str = "", self_name: str = "",
+                         tier_role: str = "",
+                         tier1_uids: Any = None) -> dict:
+        """把降级（或待重新量化）的记忆原子重新送入总结器量化，原地更新正文、向量与图谱。"""
+        atom = None
+        for a in self.store.load(key):
+            if a.id == atom_id:
+                atom = a
+                break
+        if atom is None:
+            return {"error": "not_found"}
+        if not self.available:
+            return {"error": "embedding_unavailable"}
+
+        md = dict(atom.metadata or {})
+        src = str(md.get("degraded_source") or atom.text or "").strip()
+        src = clean_chat_markers(scrub_refusal_claims(src)[0])
+        if not src:
+            return {"error": "empty"}
+        # 若原记录是以 Tier 1 用户的 QQ 昵称开头的降级聊天记录，替换称谓前缀避免再次泄漏
+        t1_set = {str(x).strip() for x in (tier1_uids or ()) if str(x).strip()}
+        role = (tier_role or "").strip()
+        t1_nicks: list[str] = []
+        if t1_set:
+            for item in (md.get("participant_identities") or []):
+                if not isinstance(item, dict):
+                    continue
+                ik = str(item.get("identity_key") or item.get("sender_id") or "").strip()
+                dn = str(item.get("display_name") or "").strip()
+                if ik in t1_set and dn:
+                    t1_nicks.append(dn)
+                    if role and dn != role:
+                        src = re.sub(rf"(?m)^(?P<pfx>(?:-\s+)?){re.escape(dn)}\s*[：:]",
+                                     rf"\g<pfx>{role}：", src)
+
+        participants = md.get("participant_identities") or [
+            {"display_name": p} for p in (md.get("participants") or []) if p
+        ]
+        kw = self._summarizer_kwargs(
+            persona_desc=persona_desc, self_name=self_name, tier_role=role,
+            tier1_names=t1_nicks)
+        result = await self.summarizer.consolidate(
+            src, participants, umo=umo or key, **kw)
+        if result.get("degraded"):
+            return {"error": "still_degraded"}
+
+        summary, facts, doc_text, _ = self._scrub_consolidation(result, src)
+        if not doc_text.strip():
+            return {"error": "empty_after_scrub"}
+
+        vec = await self.embedder.embed(doc_text)
+        if not vec:
+            return {"error": "embedding_failed"}
+
+        mid = md.get("source_memory_id")
+        dropped = 0
+        if mid:
+            try:
+                dropped = int(self.graph.forget_memory(int(mid)) or 0)
+            except Exception:
+                dropped = 0
+
+        kind = str(result.get("kind") or "document").strip().lower()
+        if kind not in ("document", "dialog", "fact", "preference"):
+            kind = "document"
+        imp = float(result.get("importance", 0.4) or 0.4)
+
+        atom.text = doc_text
+        atom.vec = to_f32(vec)
+        atom.kind = kind
+        atom.importance = imp
+        md["summary"] = summary
+        md["canonical_summary"] = summary
+        md["topics"] = list(result.get("topics") or [])
+        md["key_facts"] = list(facts)
+        md["kind"] = kind
+        md["importance"] = imp
+        md["degraded"] = False
+        md.pop("degraded_source", None)
+        md["refixed_at"] = time.time()
+        atom.metadata = md
+        self.store.touch(key, atom)
+        self.store.save(key)
+
+        if mid:
+            try:
+                await self._grow_graph(int(mid), doc_text, atom.metadata)
+            except Exception as e:
+                self.stats_counters["last_error"] = repr(e)
+                try:
+                    self.graph.save()
+                except Exception:
+                    pass
+        return {"id": atom.id, "text": atom.text, "kind": kind,
+                "topics": md["topics"], "facts": len(facts),
+                "graph_dropped": dropped}
 
     def drop_pending(self, key: str) -> int:
         """丢弃某记忆键里**尚未固化**的轮次（供 /reset 清上下文）。

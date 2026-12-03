@@ -6,7 +6,7 @@
 人格状态机、长期记忆、注意力判定、主动消息、流式分段、角色名识别、印象系统，
 再加上 **按平台实例隔离的配置与记忆库**、**人格池 × 实例的授权矩阵**。
 
-> 适用 AstrBot `>= 4.27.0`，Python `3.10+`。当前版本 **v2.4.0**（见 [CHANGELOG](CHANGELOG.md)）。
+> 适用 AstrBot `>= 4.27.0`，Python `3.10+`。当前版本 **v2.4.1**（见 [CHANGELOG](CHANGELOG.md)）。
 > 许可证 MIT，署名要求见文末。
 >
 > **发布范围说明**：本仓库只包含插件本体与配套日常（SFW）技能模板（`skills_template/`），**不提供**角色人格库、测试工具（`tests/`）及 NSFW 规范/技能。
@@ -167,7 +167,7 @@ git clone https://github.com/ThisisYLaaa/astrbot_plugin_chatcore_neo.git
 
 | 你在哪改 | 影响谁 | 存在哪 |
 |---|---|---|
-| WebUI → 插件配置（`_conf_schema.json`，共 11 组 172 项） | **只是模板**：新建实例时复制一次 | 框架配置 |
+| WebUI → 插件配置（`_conf_schema.json`，共 11 组 173 项） | **只是模板**：新建实例时复制一次 | 框架配置 |
 | 管理页 →「配置」页（选实例） | 该实例**当前**行为 | `instances/<id>/config.json` |
 
 改模板**不会**影响已有实例；要让老实例变，得在管理页里改它的那份。
@@ -317,7 +317,7 @@ git clone https://github.com/ThisisYLaaa/astrbot_plugin_chatcore_neo.git
 astrbot_plugin_chatcore_neo/
 ├── main.py                 # 插件入口：事件钩子、命令、工具、运行时（按实例一套）
 ├── metadata.yaml           # 插件元信息（name/version/author/支持平台）
-├── _conf_schema.json       # 框架配置模板（11 组 172 项）
+├── _conf_schema.json       # 框架配置模板（11 组 173 项）
 ├── core/
 │   ├── paths.py            # 所有路径从插件自身位置推导
 │   ├── instances.py        # 实例发现、目录、配置加载、「最小可用」预设
@@ -411,7 +411,7 @@ plugin_data/chatcore_neo/
 
 ## 版本与更新日志
 
-当前版本 **v2.4.0**（`metadata.yaml` 的 `version` 与 [CHANGELOG](CHANGELOG.md) 顶部条目一致）。
+当前版本 **v2.4.1**（`metadata.yaml` 的 `version` 与 [CHANGELOG](CHANGELOG.md) 顶部条目一致）。
 
 - [CHANGELOG.md](CHANGELOG.md) — 逐版本的新增 / 变更 / 修复
 - 兼容性：`astrbot_version >= 4.27.0`；支持 `aiocqhttp`、`telegram`、`discord`、`webchat`

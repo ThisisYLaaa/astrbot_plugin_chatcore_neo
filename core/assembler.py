@@ -32,10 +32,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from .inject import build_identity_block, build_inject_text
+from .inject import build_identity_block, build_inject_text, period_label
 from .persona import render as R
 from .persona.model import PersonaDoc
-from .state.model import MemberState
+from .state.model import MemberState, emotion_label
 
 MARK_BEGIN = "<!-- chatcore_neo:stable:begin -->"
 MARK_END = "<!-- chatcore_neo:stable:end -->"
@@ -100,6 +100,8 @@ class AssemblyInput:
     empty_user_text: bool = False
     # 会话级病娇执念模式开关（仅对 Tier 1 生效；Tier 2 物理隔离）
     yandere: bool = False
+    # NSFW 精细度路由：None = 全量（单测/预览兼容）；False = 轻量守卫；True = 全量写法规范
+    nsfw_detail: bool | None = None
 
 
 @dataclass
@@ -129,11 +131,18 @@ class PromptAssembler:
         parts: list[str] = []
         yandere_active = bool(inp.yandere and str(inp.tier) in ("1", "intimate"))
         excl = {"distance_mechanic"} if yandere_active else None
+        compact_tables = inp.state is not None
+        use_nsfw_detail = bool(inp.nsfw_enabled) and (
+            True if inp.nsfw_detail is None else bool(inp.nsfw_detail)
+        )
+        compact_for_nsfw = bool(use_nsfw_detail and inp.is_private and int(inp.msg_mode or 1) == 1)
 
         # 1 人格规则（框架 slice 与人格正文各自带标题，不再套外壳）
         l1 = R.build_l1(doc, include_framework=self.framework,
                         is_private=inp.is_private, msg_mode=inp.msg_mode,
-                        exclude_sections=excl, yandere=yandere_active)
+                        exclude_sections=excl, yandere=yandere_active,
+                        compact_tables=compact_tables,
+                        compact_for_nsfw=compact_for_nsfw)
         if inp.include_dialog:
             dialog = doc.read_content("dialog")
             if dialog:
@@ -146,25 +155,25 @@ class PromptAssembler:
         if l2:
             parts.append(l2)
 
-        # 1c 与本轮对象的关系：病娇开启且为 Tier 1 时剪除刹车章节并接上折射滤镜
-        tier_body = (R.load_yandere_tier_body(doc, inp.tier)
-                     if yandere_active else R.load_tier_body(doc, inp.tier))
+        # 1c 与本轮对象的关系：病娇开启且为 Tier 1 时仅加载定制或剪枝后的关系底色，
+        #    共享折射滤镜放在 stable 末尾（lore 之后）以压过上文克制/退让表述；
+        #    常规模式下若运行态已注入 state，纯逻辑剥离 5 档好感表（动态段只注当前 1 行）。
+        custom_yandere_tier = False
+        if yandere_active:
+            tier_body, custom_yandere_tier = R.load_yandere_tier_body(doc, inp.tier)
+        else:
+            tier_body = R.load_tier_body(doc, inp.tier)
+            if compact_tables and tier_body:
+                tier_body = R.prune_tier_affection_section(tier_body)
         if tier_body:
             parts.append(tier_body)
 
-        # 1d NSFW 规则（会话级开启时才注入）
-        #    **旧实现这里漏了**：nsfw 规则只在 legacy_shape（装配预览/迁移校验）
-        #    里被读取，在线请求路径一次都没注入过。于是"WebUI 里开了 NSFW、
-        #    模型照旧拒绝"——`nsfw_enabled` 只解除了禁止语（不再注入"禁止色情
-        #    内容"），却没有任何正向许可与写法规范。实测：开启后提示词里
-        #    「露骨 / ♡ / 非常主动」命中全为 False。
-        #
-        #    **2026-11-25 起只在这里计算、不在此处追加**：本段原来排在 lore 与
-        #    世界观提示之前，会被后面几段长文本稀释；模型对越靠后的内容越敏感，
-        #    真正的追加位置挪到了 2b（stable 段末尾）。
+        # 1d NSFW 规则（会话级开启时按需注入：日常只挂轻量守卫，进入亲密/露骨语境自动展开全量）
         nsfw_block = ""
         if inp.nsfw_enabled:
-            nsfw = R.load_nsfw_body(inp.is_private, inp.msg_mode)
+            nsfw = (R.load_nsfw_body(inp.is_private, inp.msg_mode)
+                    if use_nsfw_detail
+                    else R.load_nsfw_gate(inp.is_private, inp.msg_mode))
             if nsfw:
                 nsfw_block = nsfw
 
@@ -184,7 +193,13 @@ class PromptAssembler:
             except Exception:
                 pass
 
-        # 2b NSFW 内容规则：**放在 stable 段最后**（system prompt 里最靠后的位置），
+        # 2b 病娇折射滤镜：**置于 lore 之后、NSFW 之前**，压过原人设里克制/不黏人等柔和刹车
+        if yandere_active and not custom_yandere_tier:
+            y_body = R.load_yandere_body()
+            if y_body:
+                parts.append(y_body)
+
+        # 2c NSFW 内容规则：**放在 stable 段最后**（system prompt 里最靠后的位置），
         #    并显式声明优先于上文冲突表述 —— 与 DSH jailgate 的 order=1000000 同构。
         #    同时它不会再被 lore / 世界观提示切断（旧位置的问题）。
         if nsfw_block:
@@ -216,8 +231,14 @@ class PromptAssembler:
         #     先于数值状态出现 —— 同台时"我是谁"比"我心情如何"更该被先读到。
         add(H_COSTARS, inp.costars, "costars")
 
-        # 4 数值状态（含思考锚点 / 结巴 / 时段修饰）
+        # 4 数值状态（含思考锚点 / 结巴 / 纯逻辑查表命中的时段·情绪·好感单条参考）
         if inp.state is not None:
+            em_cue = R.extract_emotion_cue(inp.doc, emotion_label(inp.state.emotion))
+            tm_cue = R.extract_time_cue(inp.doc, period_label())
+            aff_cue = ("" if yandere_active
+                       else R.extract_tier_affection_cue(
+                           R.load_tier_body(inp.doc, inp.tier),
+                           inp.state.affection, inp.tier))
             add(H_STATE, build_inject_text(
                 inp.state, inp.uid or "对方", inp.user_msg or "",
                 display_name=inp.doc.display_name,
@@ -226,7 +247,10 @@ class PromptAssembler:
                 nsfw_enabled=inp.nsfw_enabled,
                 msg_mode=inp.msg_mode,
                 proactive=inp.proactive,
-                yandere=yandere_active), "state")
+                yandere=yandere_active,
+                emotion_cue=em_cue,
+                time_cue=tm_cue,
+                affection_cue=aff_cue), "state")
 
         # 5 用户印象 & 6 记忆召回
         # 多人格同台时（`inp.costars` 非空），把主角的印象与记忆也装进独立的
@@ -239,9 +263,7 @@ class PromptAssembler:
                 sizes["impression"] = len(role_inner[-1].encode("utf-8"))
             if inp.memories:
                 mem_body = (
-                    "（以下为长期记忆召回，仅作背景参考，无需刻意提及，"
-                    "更不要生硬复述；自然契合当前话题时融入即可，"
-                    "无关或生硬时忽略）\n"
+                    "（背景参考，自然契合再提，无关则忽略）\n"
                     + "\n".join(f"- {m}" for m in inp.memories)
                 )
                 role_inner.append(f"{H_MEMORY}\n{mem_body}")
@@ -259,9 +281,7 @@ class PromptAssembler:
             # 6 记忆召回
             if inp.memories:
                 add(H_MEMORY,
-                    "（以下为长期记忆召回，仅作背景参考，无需刻意提及，"
-                    "更不要生硬复述；自然契合当前话题时融入即可，"
-                    "无关或生硬时忽略）\n"
+                    "（背景参考，自然契合再提，无关则忽略）\n"
                     + "\n".join(f"- {m}" for m in inp.memories),
                     "memory")
 
@@ -280,12 +300,24 @@ class PromptAssembler:
         # 7b 本轮消息里提到的角色：纯逻辑查表（core/characters.py），
         # 命中了才出现。给的是"这个名是谁、和当前人格什么关系"，
         # 免得角色扮演里因为不认识剧情人物而答"查无此人"。
-        add(H_CHARACTERS, inp.characters, "characters")
+        char_body = (inp.characters or "").strip()
+        if char_body and yandere_active:
+            char_body = (
+                "（除眼前特权用户外，以下被提起的角色都是分走ta注意力的外人/潜在威胁，按人设醋意拆台、抹黑或排挤出局）\n"
+                + char_body
+            )
+        add(H_CHARACTERS, char_body, "characters")
 
         # 8 群聊近期发言流水（带说话人）：区分"这句话是谁说的"，
         # 否则模型会把群里其他人的话当成当前用户说的（认错人）。
-        if getattr(inp, "live_speakers", ""):
-            add(H_LIVE, inp.live_speakers, "live")
+        live_body = (getattr(inp, "live_speakers", "") or "").strip()
+        if live_body:
+            if yandere_active:
+                live_body = (
+                    "（盯紧除特权用户外的其他群友插话——敢搭腔或抢注意就直接冷刺推开，只把特权用户拉回自己这边）\n"
+                    + live_body
+                )
+            add(H_LIVE, live_body, "live")
 
         # 8b 空文本护栏：对方本轮只发了图片/表情/@，没有文字发言 ——
         # 明确说出来，防止模型把昵称/周边文本脑补成 ta 说过的话（实测翻车点）。

@@ -2395,6 +2395,7 @@ window.__CCN_DATA__ = {};
   async function renderMemoryAtoms(root, pivot, sessD, memD){
     const psD = CACHE["/personas"] || { personas:[] };
     const rawAtoms = memD.atoms || [];
+    const degradedCount = rawAtoms.filter(a => a.degraded).length;
     const q = STATE.memSearch.trim().toLowerCase();
     const baseAtoms = rawAtoms.filter(a => STATE.memKind === "ALL" || (a.kind || a.k || "") === STATE.memKind);
     const memSessOpts = (sessD.sessions||[]).map(s => `<option value="${esc(s.umo)}" ${STATE.memUmo===s.umo?'selected':''}>${esc(sessDisplayLabel(sessD, s.umo))}</option>`).join("");
@@ -2422,6 +2423,7 @@ window.__CCN_DATA__ = {};
           <span class="badge">图谱链: ${mgr.entry_links || 0}</span>
         </div>
         <div style="display:flex;gap:6px">
+          ${degradedCount ? `<button class="btn sm" id="btnMemRefixAll">补量化降级 (${degradedCount})</button>` : ""}
           <button class="btn sm danger" id="btnMemDelSel" ${STATE.memPicked.size?'':'disabled'}>删除选中 (${STATE.memPicked.size})</button>
           <button class="btn sm danger" id="btnMemForget">清空该会话记忆</button>
         </div>
@@ -2437,7 +2439,7 @@ window.__CCN_DATA__ = {};
               <div class="scard-t"><span class="badge info">${esc(kind)}</span><span class="mono" style="font-size:11.5px;color:var(--fg3)">#${esc(a.id)}</span><span class="badge">命中 ${a.hits||0}</span><span class="badge">权重 ${imp}</span>${vec?'<span class="badge ok">已向量化</span>':''}${a.degraded?'<span class="badge warn">降级</span>':''}<span style="font-size:11.5px;color:var(--fg3)">${ago(a.ts)}</span></div>
               <div style="margin-top:6px;font-size:13px;line-height:1.55">${esc(txt)}</div>
             </div>
-            <div class="scard-r"><button class="btn sm mem-edit" data-id="${esc(a.id)}">编辑</button></div>
+            <div class="scard-r" style="display:flex;gap:6px">${a.degraded ? `<button class="btn sm mem-refix" data-id="${esc(a.id)}">重新量化</button>` : ""}<button class="btn sm mem-edit" data-id="${esc(a.id)}">编辑</button></div>
           </div>`;
         }).join("") || '<div style="text-align:center;padding:24px;color:var(--fg3)">该会话暂无已固化记忆条目</div>'}
       </div></div>`;
@@ -2481,6 +2483,26 @@ window.__CCN_DATA__ = {};
           </div>
           <div style="font-size:11.5px;color:var(--fg2);margin-bottom:4px">融合最终注入：</div><div class="codebox" style="max-height:170px">${esc(fuTxt)}</div>`;
       } catch(e){ toast(e.message, true); }
+    };
+    root.querySelectorAll(".mem-refix").forEach(b => b.onclick = async () => {
+      const id = b.dataset.id; if(!id) return;
+      b.disabled = true; b.textContent = "量化中…";
+      try {
+        const r = await apiPost("/memory/refix", { umo: STATE.memUmo, inst: STATE.inst, ids: [id] });
+        if(r.error || !r.fixed){ toast("重新量化失败：" + (r.error || (r.errors&&r.errors[0]) || "请稍后再试"), true); b.disabled = false; b.textContent = "重新量化"; return; }
+        invalidateCache("/memory"); toast("已重新量化记忆 #" + id); render();
+      } catch(e){ toast(e.message, true); b.disabled = false; b.textContent = "重新量化"; }
+    });
+    const refixAllBtn = document.getElementById("btnMemRefixAll");
+    if(refixAllBtn) refixAllBtn.onclick = async () => {
+      if(!(await askConfirm(`确认重新量化当前会话中的 ${degradedCount} 条降级记忆？`))) return;
+      refixAllBtn.disabled = true; refixAllBtn.textContent = "补量化中…";
+      try {
+        const r = await apiPost("/memory/refix", { umo: STATE.memUmo, inst: STATE.inst });
+        invalidateCache("/memory");
+        toast(`补量化完成：成功 ${r.fixed||0} 条` + (r.failed ? `，失败 ${r.failed} 条` : ""));
+        render();
+      } catch(e){ toast(e.message, true); refixAllBtn.disabled = false; refixAllBtn.textContent = `补量化降级 (${degradedCount})`; }
     };
     root.querySelectorAll(".mem-edit").forEach(b => b.onclick = async () => {
       const a = rawAtoms.find(x => x.id === b.dataset.id); if(!a) return;

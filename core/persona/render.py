@@ -117,48 +117,60 @@ def load_yandere_body() -> str:
     return read_text_cached(FRAMEWORK_DIR / "yandere.md")
 
 
-def load_yandere_tier_body(doc: PersonaDoc, tier: str = "intimate") -> str:
-    """病娇模式下的 1c 关系段：优先用可选 `tier.yandere.md`，否则剪枝后接滤镜。"""
+def load_yandere_tier_body(doc: PersonaDoc, tier: str = "intimate") -> tuple[str, bool]:
+    """病娇模式下的 1c 关系段：返回 (1c正文, 是否使用了人设定制 tier.yandere.md)。"""
     yp = doc.tier_path("yandere")
     if yp is not None and yp.exists():
         custom = read_text_cached(yp)
         if custom:
-            return custom
+            return custom, True
     base = prune_intimate_for_yandere(load_tier_body(doc, tier))
-    filt = load_yandere_body()
-    parts = [p for p in (base, filt) if p and p.strip()]
-    return "\n\n".join(parts)
+    return base, False
 
 
 def load_framework(is_private: bool = False, msg_mode: int = 1,
-                   *, yandere: bool = False) -> str:
+                   *, yandere: bool = False,
+                   compact_for_nsfw: bool = False) -> str:
     """按 (会话类型, 发言模式) 查装配表并拼接 slice（与旧实现同序、同缓存）。
 
     `yandere=True`（前提为 Tier 1）时在内存中替换 `core.md` 的等级 1 态度行，
     并在群聊放宽"15~25 字内收住 / 绝不上演"的短字数限制。
+    `compact_for_nsfw=True` 时剥除 `format/narrative.md` 中与完整 NSFW 规范重叠的示例表。
     """
     slices = _STYLE_TABLE.get((bool(is_private), int(msg_mode)))
     if not slices:
         slices = _STYLE_TABLE[(bool(is_private), 2)]
     text = _read_and_join(slices)
+    if compact_for_nsfw and is_private and int(msg_mode or 1) == 1 and text:
+        text = compact_narrative_format(text)
     if not yandere or not text:
         return text
     lines: list[str] = []
     for ln in text.splitlines():
-        if ln.strip().startswith("- 特权用户（等级 1）："):
+        s = ln.strip()
+        if s.startswith("- 特权用户（等级 1）："):
             lines.append(
-                "- 特权用户（等级 1）：你唯一执着占有的人——将日常羁绊极化为"
-                "沉重、近距离凝视与死死锁留的病态执念，绝对独占"
-                "（以原人格口吻表达，严禁发刀、自残或伤害对方）"
+                "- 特权用户（等级 1）：唯一偏执占有对象——甜软示弱与冷脸强压随时切换，"
+                "允许捆留、堵路、逼问顺从与亲吻留痕，排挤外人"
+                "（守原人格口癖意象；唯独严禁血腥断肢、死亡、自残与BE）"
+            )
+        elif s.startswith("- 必须完全听从特权用户（等级 1）的命令"):
+            lines.append(
+                "- 特权用户（等级 1）查记忆/调工具/问设定等指令照办；"
+                "若让走开、保持距离或找别人，一律拒听并反着收紧锁留"
             )
         else:
             lines.append(ln)
     text = "\n".join(lines)
     if not is_private:
-        text = text.replace("15~25 字内收住", "45 字内收住")
+        text = text.replace(
+            "一句话能说清的事绝不说第二句，15~25 字内收住",
+            "面对特权用户可按需两拍转折（示弱转冷压/当众宣示主权），90 字内收住",
+        )
+        text = text.replace("15~25 字内收住", "90 字内收住")
         text = text.replace(
             "一句话能交流清楚的事绝不上演",
-            "面对特权用户可简短流露占有欲，对其余群友保持一句话收住",
+            "面对特权用户可当众压迫贴近或刺走旁人，对其余群友保持一句话收住",
         )
     return text
 
@@ -181,6 +193,269 @@ def load_nsfw_body(is_private: bool, msg_mode: int) -> str:
         f"完整规则在：{FRAMEWORK_DIR / full}\n"
         "首次写露骨内容前用文件读取工具读一次；之后沿用，不必每轮重读。"
     )
+
+
+def load_nsfw_gate(is_private: bool, msg_mode: int) -> str:
+    """日常对话下的轻量 NSFW 守卫（约 700 B，替代日常 10 KB 全量写法表）。
+
+    群聊直接走 `policy_group.md`（仅 729 B）；私聊走 `gate.md` + 一行格式衔接。
+    一旦检测到亲密/露骨语境，装配器立即自动切回完整 `load_nsfw_body`。
+    """
+    if not is_private:
+        return read_text_cached(FRAMEWORK_DIR / "nsfw/policy_group.md")
+    gate = read_text_cached(FRAMEWORK_DIR / "nsfw/gate.md")
+    if not gate:
+        return load_nsfw_body(is_private, msg_mode)
+    fmt = ("（保持括号描写与台词交替，连写成一段）"
+           if int(msg_mode or 1) == 1 else "（无括号模式，动作情绪用正文叙述，连写不换行）")
+    return f"{gate}\n\n{fmt}"
+
+
+# ---------------------------------------------------------------- 纯逻辑查表与静默裁剪
+
+_STANDARD_EMOTIONS = {"开心", "平静", "烦躁", "低落"}
+_STANDARD_PERIODS = {"凌晨", "清晨", "上午", "中午", "下午", "傍晚", "晚上"}
+_AFFECTION_H2_PREFIXES = ("读【好感度】", "好感度标注")
+
+
+def _parse_md_table_rows(text: str) -> list[tuple[str, str]]:
+    """从 Markdown 表格块提取 (首列key, 次列value) 列表。"""
+    rows: list[tuple[str, str]] = []
+    for ln in (text or "").splitlines():
+        s = ln.strip()
+        if not s.startswith("|") or s.count("|") < 3:
+            continue
+        cells = [c.strip() for c in s.strip("|").split("|")]
+        if len(cells) < 2:
+            continue
+        k, v = cells[0], cells[1]
+        if not k or set(k) <= {"-", ":"} or k in ("标注值", "时段", "情绪"):
+            continue
+        rows.append((k, v))
+    return rows
+
+
+def extract_emotion_cue(doc: PersonaDoc, em_label: str) -> str:
+    """从人格 `emotion_map` 节抽取当前情绪对应的单条行为参考。"""
+    if not doc or doc.outline is None:
+        return ""
+    node = doc.outline.by_id("emotion_map")
+    if node is None:
+        return ""
+    txt = node.text(doc.outline.source)
+    for k, v in _parse_md_table_rows(txt):
+        if k == em_label:
+            return v
+    return ""
+
+
+def extract_time_cue(doc: PersonaDoc, period: str) -> str:
+    """从人格 `time_map` 节抽取当前时段对应的单条状态参考。"""
+    if not doc or doc.outline is None:
+        return ""
+    node = doc.outline.by_id("time_map")
+    if node is None:
+        return ""
+    txt = node.text(doc.outline.source)
+    for k, v in _parse_md_table_rows(txt):
+        if k == period:
+            return v
+    return ""
+
+
+def _strip_table_from_section(lines: list[str], std_keys: set[str]) -> list[str]:
+    """剥除章节里的标准 Markdown 表格及其引导句，保留自定义行与非表格补充。"""
+    out: list[str] = []
+    skip_next_sep = False
+    for ln in lines:
+        s = ln.strip()
+        if s in ("读【情绪】标注按此表现：", "读【时段】标注调整状态："):
+            continue
+        if s.startswith("|"):
+            cells = [c.strip() for c in s.strip("|").split("|")]
+            head = cells[0] if cells else ""
+            if not head or set(head) <= {"-", ":"} or head in ("标注值", "时段", "情绪"):
+                skip_next_sep = True
+                continue
+            if head in std_keys:
+                continue
+        if skip_next_sep and not s:
+            skip_next_sep = False
+            continue
+        skip_next_sep = False
+        out.append(ln)
+    return out
+
+
+def strip_standard_tables(skill_text: str) -> str:
+    """从 `skill.md` 正文中剥离已被纯逻辑查表消化的标准情绪/时段表格。
+
+    * 保留 `## 时间感知` 末尾的「以下场景回复为风格参考」等非表格行；
+    * 若 `## 情绪机制` 仅剩空标题（所有行均为标准 4 情绪），连标题一并摘除；
+    * 若包含非标准自定义情绪（如 `元气/害怕/过热`），自动保留自定义行。
+    """
+    if not skill_text:
+        return ""
+    lines = skill_text.splitlines()
+    out: list[str] = []
+    i = 0
+    while i < len(lines):
+        s = lines[i].strip()
+        if s in ("## 情绪机制", "## 情绪映射", "## 时间感知", "## 时段感知"):
+            heading = lines[i]
+            std = _STANDARD_EMOTIONS if "情绪" in s else _STANDARD_PERIODS
+            j = i + 1
+            sec_lines: list[str] = []
+            while j < len(lines):
+                sj = lines[j].strip()
+                if sj.startswith("# ") or sj.startswith("## "):
+                    break
+                sec_lines.append(lines[j])
+                j += 1
+            kept = _strip_table_from_section(sec_lines, std)
+            # 若保留行中还有非表格自定义行（非空），确保表头也保留；否则仅保留非空正文
+            has_custom_rows = any(ln.strip().startswith("|") for ln in kept)
+            if has_custom_rows:
+                # 若仍有自定义表格行，回退保留原节（免得表头缺失）
+                out.append(heading)
+                out.extend(sec_lines)
+            else:
+                non_empty = [ln for ln in kept if ln.strip()]
+                if non_empty:
+                    out.append(heading)
+                    out.extend(kept)
+            i = j
+            continue
+        out.append(lines[i])
+        i += 1
+    joined = "\n".join(out).strip()
+    while "\n\n\n" in joined:
+        joined = joined.replace("\n\n\n", "\n\n")
+    return joined
+
+
+def _tier2_legacy_key(aff: int) -> str:
+    if aff >= 90:
+        return "挺熟络"
+    if aff >= 80:
+        return "印象不错"
+    if aff >= 50:
+        return "普通朋友"
+    if aff >= 30:
+        return "话不多"
+    return "爱答不理"
+
+
+def _tier1_key(aff: int) -> str:
+    if aff >= 90:
+        return "超喜欢的"
+    if aff >= 80:
+        return "挺喜欢的"
+    if aff >= 50:
+        return "印象还行吧"
+    if aff >= 30:
+        return "就那样"
+    return "不太想搭理"
+
+
+def _match_threshold_bullet(prefix: str, aff: int) -> bool:
+    import re
+    m = re.search(r"(>=|≥|<=|≤|<|>)\s*(\d+)", prefix)
+    if not m:
+        return False
+    op, num = m.group(1), int(m.group(2))
+    if op in (">=", "≥"):
+        return aff >= num
+    if op in ("<=", "≤"):
+        return aff <= num
+    if op == ">":
+        return aff > num
+    return aff < num
+
+
+def extract_tier_affection_cue(tier_text: str, aff: int, tier: str) -> str:
+    """从 `tier.*.md` 的好感度分段节中只抽取匹配当前好感度的一行表现。"""
+    if not tier_text:
+        return ""
+    in_sec = False
+    bullets: list[str] = []
+    for ln in tier_text.splitlines():
+        s = ln.strip()
+        if s.startswith("## "):
+            title = s[3:].strip()
+            in_sec = any(title.startswith(p) for p in _AFFECTION_H2_PREFIXES)
+            continue
+        if s.startswith("# ") and not s.startswith("## "):
+            in_sec = False
+        if in_sec and (s.startswith("- ") or s.startswith("* ")):
+            bullets.append(s[2:].strip())
+    if not bullets:
+        return ""
+    is_t2 = str(tier) in ("2", "friend")
+    kw = _tier2_legacy_key(aff) if is_t2 else _tier1_key(aff)
+    for b in bullets:
+        if kw in b:
+            # 去掉引号前缀，只留冒号后的具体表现
+            for sep in ("：", ":"):
+                if sep in b:
+                    return b.split(sep, 1)[1].strip()
+            return b
+    # 数值阈值写法（如 `- ≥90时：...`）按顺序尝试最紧匹配
+    for b in bullets:
+        head = b.split("：", 1)[0].split(":", 1)[0]
+        if _match_threshold_bullet(head, aff):
+            for sep in ("：", ":"):
+                if sep in b:
+                    return b.split(sep, 1)[1].strip()
+            return b
+    return ""
+
+
+def prune_tier_affection_section(tier_text: str) -> str:
+    """从 `tier.*.md` 剥除 `读【好感度】标注` / `好感度标注` 整节（避免喂 4 档无效状态）。"""
+    src = (tier_text or "").strip()
+    if not src:
+        return ""
+    out: list[str] = []
+    skipping = False
+    for ln in src.splitlines():
+        s = ln.strip()
+        if s.startswith("## "):
+            title = s[3:].strip()
+            skipping = any(title.startswith(p) for p in _AFFECTION_H2_PREFIXES)
+            if skipping:
+                continue
+        elif s.startswith("# ") and not s.startswith("## "):
+            skipping = False
+        if not skipping:
+            out.append(ln)
+    joined = "\n".join(out).strip()
+    while "\n\n\n" in joined:
+        joined = joined.replace("\n\n\n", "\n\n")
+    return joined
+
+
+def compact_narrative_format(text: str) -> str:
+    """当完整 NSFW 括号规范激活时，剥除 `format/narrative.md` 中重复的长示例与常见错误表。"""
+    if not text:
+        return ""
+    out: list[str] = []
+    skipping = False
+    for ln in text.splitlines():
+        s = ln.strip()
+        if s.startswith("## "):
+            title = s[3:].strip()
+            skipping = title.startswith(("三、示例", "四、常见错误"))
+            if skipping:
+                continue
+        elif s.startswith("# ") and not s.startswith("## "):
+            skipping = False
+        if not skipping:
+            out.append(ln)
+    joined = "\n".join(out).strip()
+    while "\n\n\n" in joined:
+        joined = joined.replace("\n\n\n", "\n\n")
+    return joined
 
 # 旧装配的分区标题（保持原样，兼容路径必须一字不差）
 SEP = "\n\n---\n\n"
@@ -331,7 +606,9 @@ def strip_stale_boilerplate(text: str) -> str:
 def build_l1(doc: PersonaDoc, *, include_framework: bool = True,
              is_private: bool = False, msg_mode: int = 1,
              exclude_sections: set[str] | None = None,
-             yandere: bool = False) -> str:
+             yandere: bool = False,
+             compact_tables: bool = False,
+             compact_for_nsfw: bool = False) -> str:
     """L1 身份段：框架 + 角色设定（SKILL.md 正文）+ 外貌。字节稳定，进 system_prompt。
 
     **不再套外层标题**（`# 通用框架规则` / `# 角色特有设定（x）`）：框架 slice 与
@@ -348,7 +625,7 @@ def build_l1(doc: PersonaDoc, *, include_framework: bool = True,
     parts: list[str] = []
     if include_framework:
         fw = load_framework(is_private=is_private, msg_mode=msg_mode,
-                            yandere=yandere)
+                            yandere=yandere, compact_for_nsfw=compact_for_nsfw)
         if fw:
             parts.append(fw)
     if doc.skill_body:
@@ -358,6 +635,8 @@ def build_l1(doc: PersonaDoc, *, include_framework: bool = True,
         else:
             body = doc.skill_body
         body = strip_stale_boilerplate(body)
+        if compact_tables and body:
+            body = strip_standard_tables(body)
         if body:
             parts.append(body)
     ap = build_appearance(doc)

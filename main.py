@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -2180,21 +2181,28 @@ class ChatCoreNeoPlugin(Star):
         except Exception as e:
             logger.debug(f"[chatcore_neo] 戳一戳处理失败: {e!r}")
 
-        # 连发合并计数
-        try:
-            if not compat.is_simulated(event):
-                self.merge.note(event.unified_msg_origin, event.message_str or "")
-        except Exception:
-            pass
-
         # ── 叫醒词分流（call_prefix）──
         # 以叫醒词开头的消息：剥掉词、叫醒进 LLM 链路，但**不触发指令**。
-        # 必须放在注意力判定之前：叫醒词是"用户明确在跟机器人说话"，
-        # 不该再掷一次骰子（见 `_maybe_call_prefix` 的文档）。
+        # 必须放在连发合并 / 注意力判定之前：既让剥词后的正文进 MergeGate，
+        # 又让它不会被当成命令过滤掉（见 `_maybe_call_prefix` 的文档）。
         try:
             self._maybe_call_prefix(event)
         except Exception as e:
             logger.warning(f"[chatcore_neo] 叫醒词处理异常（忽略，按普通消息继续）: {e!r}")
+
+        is_cmd = False
+        try:
+            is_cmd = self._is_command_event(event)
+        except Exception:
+            is_cmd = False
+
+        # 连发合并计数（指令绝不进连发队列，避免把 `/yandere on` 等指令漏给下一轮 LLM）
+        if not is_cmd:
+            try:
+                if not compat.is_simulated(event):
+                    self.merge.note(event.unified_msg_origin, event.message_str or "")
+            except Exception:
+                pass
 
         # ── 注意力触发（软触发）──
         # 普通群消息走不到 on_llm_request，判定必须在这里做；
@@ -2205,10 +2213,9 @@ class ChatCoreNeoPlugin(Star):
             logger.warning(f"[chatcore_neo] 注意力判定异常（忽略，按不接话处理）: {e!r}")
 
         # 记录用户活动时间，主动消息据此判断"多久没说话了"。
-        # **合成事件不算用户说话** —— 否则"戳一戳回应 / 主动开口"自己会把
-        # 空闲计时器清零，页面上看到的空闲时间永远是 0，
-        # 而且主动消息的 idle 判据会被自己的上一句话重置。
-        if not compat.is_simulated(event):
+        # **合成事件与指令不算用户聊天** —— 否则指令既会被当成"刚说过话"重置空闲计时，
+        # 还会混进群聊发言流水里展示给 LLM。
+        if not compat.is_simulated(event) and not is_cmd:
             try:
                 doc = self._persona_for(event.unified_msg_origin)
                 self.scheduler.note_user_message(
@@ -2689,7 +2696,7 @@ class ChatCoreNeoPlugin(Star):
                 try:
                     marker_block = build_marker_block(
                         uid=_at_uid, user_name=_mk_uname, message_id=_mid,
-                        at_enabled=bool(self._cfg("enable_markers", True)),
+                        at_enabled=(not is_private and bool(self._cfg("enable_markers", True))),
                         reply_enabled=bool(self._cfg("enable_markers", True)))
                 except Exception as e:
                     logger.debug(f"[chatcore_neo] 标记协议段生成失败: {e!r}")
@@ -2740,6 +2747,7 @@ class ChatCoreNeoPlugin(Star):
                 costars=costar_block,
                 notices=[_switch_notice] if _switch_notice else [],
                 yandere=eff_yandere,
+                nsfw_detail=(self._is_nsfw_context(msg, st, umo) if eff_nsfw else False),
             )
             result = self.assembler.build(inp)
 
@@ -3188,6 +3196,7 @@ class ChatCoreNeoPlugin(Star):
 
             # 记忆写入放后台任务，不阻塞本轮回复；合成事件无真实用户消息，跳过。
             _refused_final = bool(event.get_extra(X_REFUSED_TURN, False))
+            _mem_tier = str(event.get_extra(X_TIER, "") or "")
             if (self.memory.available and user_msg.strip() and not simulated
                     and not _refused_final):
                 if active_costars:
@@ -3201,11 +3210,12 @@ class ChatCoreNeoPlugin(Star):
                     self._spawn(self._remember_multi(
                         umo, _participating, mem_uid, user_msg,
                         resp.completion_text or "", _sp_transcript,
-                        event.get_sender_name() or "", spoke_map=spoke_map))
+                        event.get_sender_name() or "", spoke_map=spoke_map,
+                        tier=_mem_tier))
                 else:
                     self._spawn(self._remember(
                         umo, pid, mem_uid, user_msg, resp.completion_text or "",
-                        event.get_sender_name() or ""))
+                        event.get_sender_name() or "", tier=_mem_tier))
 
             # 印象总结同样后台化（到轮数阈值才真的跑）。
             _doc = self.personas.get(pid)
@@ -3708,11 +3718,37 @@ class ChatCoreNeoPlugin(Star):
         except Exception:
             return {}
 
+    def _world_role(self, pid: str) -> str:
+        """人格在世界观中对 Tier 1 核心对话对象的称谓（如「管理员」「开拓者」）。"""
+        try:
+            d = self.personas.get(pid)
+            return str(getattr(d, "world_role", "") or "").strip() if d else ""
+        except Exception:
+            return ""
+
+    def _tier1_uids_for(self, umo: str) -> set[str]:
+        """收集本会话（及同记忆组各实例）的 Tier 1 特权用户 uid。"""
+        out: set[str] = set()
+        try:
+            u = self.privilege.uid_for(umo)
+            if u:
+                out.add(u)
+            if self.groups.in_group(umo):
+                g = self.groups.group_of(umo)
+                for m in self.groups.members(g):
+                    mu = self.privilege.uid_for(m)
+                    if mu:
+                        out.add(mu)
+        except Exception:
+            pass
+        return out
+
     def _persona_desc(self, pid: str) -> str:
         """构造总结代理用的角色身份描述。
 
         第一人称记忆的前提是总结代理知道"我"是谁：这里给出角色名、
-        身份与一小段人设摘录；找不到人格时返回空串（退化通用口吻）。
+        人设简介与一段人设摘录；找不到人格时返回空串（退化通用口吻）。
+        注意：`d.world_role` 是对方（Tier 1）的称谓，绝不能写成角色自己的身份。
         """
         try:
             d = self.personas.get(pid)
@@ -3721,8 +3757,9 @@ class ChatCoreNeoPlugin(Star):
         if d is None:
             return ""
         parts = [f"你扮演的角色是「{d.display_name}」"]
-        if d.world_role:
-            parts.append(f"身份：{d.world_role}")
+        desc = str((getattr(d, "skill_frontmatter", None) or {}).get("description") or "").strip()
+        if desc:
+            parts.append(f"角色定位：{desc[:220]}")
         body = (d.skill_body or "").strip()
         if body:
             parts.append("角色人设摘录（帮助把握口吻）：\n" + body[:300])
@@ -3752,11 +3789,34 @@ class ChatCoreNeoPlugin(Star):
             out.append(default_pid)
         return out
 
+    async def _maybe_refix_degraded(self, key: str, umo: str,
+                                    t1_uids: set[str]) -> None:
+        """总结模型刚刚正常跑通时，顺手把本库里遗留的 1 条降级记忆补量化。"""
+        try:
+            from .core.memory.service import is_degraded_atom
+            atoms = list(self.memory.store.load(key))
+            target = next((a for a in atoms if is_degraded_atom(a)), None)
+            if target is None:
+                return
+            apid = str(target.persona or "")
+            res = await self.memory.refix_atom(
+                key, target.id, umo=umo,
+                persona_desc=self._persona_desc(apid) if apid else "",
+                tier_role=self._world_role(apid) if apid else "",
+                tier1_uids=t1_uids)
+            if res and not res.get("error"):
+                logger.info(
+                    f"[chatcore_neo] 自动补量化降级记忆成功 id={target.id!r} "
+                    f"persona={apid!r} 事实={res.get('facts', 0)}")
+        except Exception as e:
+            logger.debug(f"[chatcore_neo] 自动补量化降级记忆跳过: {e!r}")
+
     async def _remember_multi(self, umo: str, pids: list[str], uid: str,
                               user_msg: str, reply: str,
                               speaker_reply: str,
                               user_name: str = "",
-                              spoke_map: dict[str, str] | None = None) -> None:
+                              spoke_map: dict[str, str] | None = None,
+                              tier: str = "") -> None:
         """多人同台共享现场记录：缓冲只存 1 份，按各自第一人称并发固化。"""
         try:
             clean_pids = [p for p in dict.fromkeys(pids) if p]
@@ -3766,7 +3826,7 @@ class ChatCoreNeoPlugin(Star):
             self.memory.note_turn(
                 key, user_msg, reply,
                 persona=clean_pids[0], uid=uid, user_name=user_name,
-                personas=clean_pids, speaker_reply=speaker_reply)
+                tier=tier, personas=clean_pids, speaker_reply=speaker_reply)
             if self.groups.in_group(umo):
                 smap = spoke_map or {}
                 for p in clean_pids:
@@ -3777,6 +3837,7 @@ class ChatCoreNeoPlugin(Star):
                             persona=p)
                     except Exception as e:
                         logger.debug(f"[chatcore_neo] 组内近况写入失败: {e!r}")
+            t1_uids = self._tier1_uids_for(umo)
             due = [p for p in clean_pids
                    if self.memory.should_consolidate(key, persona=p)]
             if due:
@@ -3784,21 +3845,28 @@ class ChatCoreNeoPlugin(Star):
                     self.memory.consolidate(
                         key, session_id=key, persona_id=p, umo=umo,
                         persona_desc=self._persona_desc(p),
-                        self_name=self._pname(p))
+                        self_name=self._pname(p),
+                        tier_role=self._world_role(p),
+                        tier1_uids=t1_uids)
                     for p in due
                 ), return_exceptions=True)
+                any_ok = False
                 for p, r in zip(due, results):
                     if isinstance(r, dict) and r:
+                        if not r.get("degraded"):
+                            any_ok = True
                         logger.info(
                             f"[chatcore_neo] 多人格记忆固化({p}): "
                             f"{r['facts']} 条事实 / {len(r['topics'])} 个话题"
                             + ("（降级）" if r.get("degraded") else ""))
+                if any_ok:
+                    await self._maybe_refix_degraded(key, umo, t1_uids)
         except Exception as e:
             logger.debug(f"[chatcore_neo] 多人格记忆写入失败: {e!r}")
 
     async def _remember(self, umo: str, pid: str, uid: str,
                         user_msg: str, reply: str,
-                        user_name: str = "") -> None:
+                        user_name: str = "", tier: str = "") -> None:
         """把一轮对话写进记忆。用独立流程，绝不碰主对话的 req。
 
         记忆按**记忆组键**写入，因此归入同一组的多个会话共享记忆。
@@ -3806,7 +3874,7 @@ class ChatCoreNeoPlugin(Star):
         try:
             key = self.groups.group_of(umo)
             self.memory.note_turn(key, user_msg, reply, persona=pid, uid=uid,
-                                  user_name=user_name)
+                                  user_name=user_name, tier=tier)
             # 人格组：把这一轮记进跨会话近况（供组内**其他会话**下一轮参考）
             try:
                 if self.groups.in_group(umo):
@@ -3817,14 +3885,19 @@ class ChatCoreNeoPlugin(Star):
             # 攒够一个窗口才固化：固化会调 LLM 总结 + 抽取图谱 + 给条目补向量，
             # 不能每轮都做；按人格计数，避免把切换前他人格的对话混进本轮记忆
             if self.memory.should_consolidate(key, persona=pid):
+                t1_uids = self._tier1_uids_for(umo)
                 r = await self.memory.consolidate(
                     key, session_id=key, persona_id=pid, umo=umo,
-                    persona_desc=self._persona_desc(pid))
+                    persona_desc=self._persona_desc(pid),
+                    tier_role=self._world_role(pid),
+                    tier1_uids=t1_uids)
                 if r:
                     logger.info(
                         f"[chatcore_neo] 记忆固化: {r['facts']} 条事实 / "
                         f"{len(r['topics'])} 个话题"
                         + ("（降级：总结不可用）" if r.get("degraded") else ""))
+                    if not r.get("degraded"):
+                        await self._maybe_refix_degraded(key, umo, t1_uids)
         except Exception as e:
             logger.debug(f"[chatcore_neo] 记忆写入失败: {e!r}")
 
@@ -4885,6 +4958,43 @@ class ChatCoreNeoPlugin(Star):
         except Exception:
             return []
 
+    def _is_command_event(self, event) -> bool:
+        """判定消息是否为指令（或带唤醒前缀的命令输入），这类消息不应展示给 LLM。"""
+        if event is None:
+            return False
+        try:
+            if event.get_extra(X_CALL_PREFIX, False):
+                return False
+        except Exception:
+            pass
+        try:
+            handlers = event.get_extra("activated_handlers", None) or []
+            for h in handlers:
+                for flt in (getattr(h, "event_filters", None) or ()):
+                    if type(flt).__name__ in ("CommandFilter", "CommandGroupFilter"):
+                        return True
+        except Exception:
+            pass
+        try:
+            parsed = event.get_extra("handlers_parsed_params", None)
+            if isinstance(parsed, dict) and parsed:
+                return True
+        except Exception:
+            pass
+        prefixes = ["/"] + [p for p in self._wake_prefixes() if p and p != "/"]
+        candidates = [getattr(event, "message_str", None)]
+        try:
+            mobj = getattr(event, "message_obj", None)
+            if mobj is not None:
+                candidates.append(getattr(mobj, "message_str", None))
+        except Exception:
+            pass
+        for txt in candidates:
+            s = (txt or "").lstrip()
+            if s and any(s.startswith(p) for p in prefixes):
+                return True
+        return False
+
     def _call_prefixes(self) -> list:
         """叫醒词名单（全局配置项 `call_prefix`，默认空 = 不启用）。
 
@@ -5292,11 +5402,10 @@ class ChatCoreNeoPlugin(Star):
     def _record_live(self, event) -> None:
         """把一条群聊发言记进流水（带 uid + 昵称）。
 
-        只记真实用户消息：私聊/合成事件/gutoken 不计。命令类消息也记
-        （不影响正确性，能帮模型理解群内语境）。
+        只记真实用户聊天消息：私聊/合成事件/gutoken/指令均不计。
         """
         try:
-            if event.is_private_chat():
+            if event.is_private_chat() or self._is_command_event(event):
                 return
         except Exception:
             return
@@ -5367,6 +5476,37 @@ class ChatCoreNeoPlugin(Star):
         if not compat.is_simulated(event):
             return False
         return compat.simulated_source(event) != "persona_switch"
+
+    _NSFW_CONTEXT_RE = re.compile(
+        r"露骨|色情|肉文|黄文|开车|成人向|限制级|R18|18\+|NSFW|nsfw|发情|"
+        r"调教|束缚|捆绑|项圈|口交|后入|高潮|潮吹|射精|内射|自慰|揉胸|"
+        r"亲吻|舌吻|脱衣|裸体|贴近|摸我|抱紧|上床|做爱|性交|续写|接着写|往下写|"
+        r"再深|重口|L[1-5]\b|奶头|乳尖|小穴|肉棒|淫水|爱液|sd生图",
+        re.I,
+    )
+
+    def _is_nsfw_context(self, msg: str, state: Any, umo: str) -> bool:
+        """纯逻辑判断当前是否处于需要展开完整 10KB NSFW 规范的语境。
+
+        命中任一即返回 True：① `nsfw_plot` 剧情进行中；② 淫乱度 ≥ 60；
+        ③ 本轮消息或最近 2 条历史消息包含亲密/露骨/续写意图词。
+        """
+        try:
+            store = getattr(self, "_nsfw_plot", None)
+            if store is not None and store.get(umo):
+                return True
+        except Exception:
+            pass
+        if getattr(state, "lewdness", 0) >= 60:
+            return True
+        if msg and self._NSFW_CONTEXT_RE.search(msg):
+            return True
+        log = list(getattr(state, "conversation_log", []) or [])
+        for entry in log[-2:]:
+            c = str((entry or {}).get("content") or "")
+            if c and self._NSFW_CONTEXT_RE.search(c):
+                return True
+        return False
 
     # ------------------------------------------------------------ 会话存活
     def _alive_snapshot(self) -> set[str] | None:

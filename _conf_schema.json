@@ -568,10 +568,21 @@
   "memory_summary_timeout": {
     "description": "记忆固化：超时（秒）",
     "type": "int",
-    "hint": "超时降级为「原文当摘要」，记忆不丢。",
-    "default": 30,
+    "hint": "单次调用超时（默认 60 秒，失败会自动重试）；仍超时才降级为原文摘要，记忆不丢。",
+    "default": 60,
     "min": 1,
     "max": 180,
+    "condition": {
+      "enable_memory": true
+    }
+  },
+  "memory_summary_retries": {
+    "description": "记忆固化：最大尝试次数",
+    "type": "int",
+    "hint": "含首次调用在内最多尝试几次（默认 2 次，超时/解析失败时自动重试 1 次）。",
+    "default": 2,
+    "min": 1,
+    "max": 5,
     "condition": {
       "enable_memory": true
     }

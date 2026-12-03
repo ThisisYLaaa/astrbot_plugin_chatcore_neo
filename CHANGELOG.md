@@ -1,5 +1,35 @@
 # 更新日志
 
+## v2.4.1 — 2026-12-03
+
+> 本次更新聚焦**提示词精细化装配与按需瘦身**、**重度病娇执念表现调优**、**记忆固化重试与管理页一键补量化**，以及配套 SFW 技能模板同步；仓库仍只发布插件本体与配套 SFW 技能模板（`skills_template/`），不包含测试工具（`tests/`）、广告技能与 NSFW 技能。
+
+### 新增
+
+- **记忆固化自动重试与 WebUI 补量化**（`_conf_schema.json`、`core/memory/summarizer.py`、`core/memory/service.py`、`core/webadmin.py`、`pages/admin/index.html`、`migrations/audit_and_fix_memory.py`）：
+  - 新增 `memory_summary_retries`（默认 `2` 次），`memory_summary_timeout` 默认由 `30` 秒调整为 `60` 秒，降低总结超时导致的降级率；
+  - 新增 `is_degraded_atom` / `MemoryService.refix_atom` 与 `POST /api/chatcore_neo/memory/refix`，管理页记忆列表展示降级状态徽标，支持单条「重新量化」与整会话「补量化降级」；总结完成后若未降级自动顺带补量化残留降级条目；
+  - 新增离线批量审计/修复脚本 `migrations/audit_and_fix_memory.py`（支持先出干跑对照预览 JSON/Markdown 再 `--apply-from` 落盘）。
+- **NSFW 按语境按需展开与结构化静态表剥离**（`core/persona/render.py`、`core/assembler.py`、`main.py`）：
+  - 新增 `main._is_nsfw_context` 与 `AssemblerInput.nsfw_detail`，日常开启 NSFW 时只注入轻量守卫（`load_nsfw_gate`），进入露骨/亲密语境自动展开全量规范；私聊剧情向全量展开时自动剥离 `format/narrative.md` 中重叠的示例表（`compact_narrative_format`）；
+  - 当运行时已注入当前【情绪 / 时段 / 好感】单行状态时，纯逻辑裁剪人格正文及关系段中的静态多行查表（`prune_tier_affection_section` 等），降低每轮稳定段体积。
+
+### 变更
+
+- **病娇执念模式与共享折射滤镜调优**（`core/assembler.py`、`core/persona/render.py`、`core/inject.py`、`skills_template/_pfm_framework/yandere.md`）：
+  - `load_yandere_tier_body` 改为返回 `(body, custom_yandere_tier)`；`yandere.md` 共享滤镜移至 `stable` 段末尾（`lore` 之后）压过上文克制/退让表述（存在定制 `tier.yandere.md` 时不再重复拼接）；
+  - 强化重度病娇双面反差、Tier 1 抗命收紧逻辑及好感度状态注入描述。
+- **记忆总结称呼规范化**（`core/memory/summarizer.py`、`main.py`）：
+  - 固化总结显式传入世界观固定称谓 `tier_role` 与 Tier 1 用过的 QQ 昵称清单 `tier1_names`，避免摘要里混入「你 / 对方」或 QQ 昵称。
+- **工具调用垫话约束与私聊 `@` 收紧**（`skills_template/_pfm_framework/{core.md, format/common.md}`、`main.py`）：
+  - 明确查记忆/设定等幕后工具调用时正文留空，同步更新 `skills_template` 中的 3 份 SFW 切片（`core.md`、`format/common.md`、`yandere.md`）；
+  - 私聊自动关闭 `[[at:uid]]` 标记引导。
+
+### 修复
+
+- **指令事件不再误入连发合并或群聊流水**（`main.py`：`_is_command_event`）：
+  - `/yandere on` 等指令跳过 `MergeGate` 与群聊发言流水记录，防止指令文本在连发窗口漏给下一轮 LLM。
+
 ## v2.4.0 — 2026-12-02
 
 > 本版本对比 `v2.3.0`（含 11 月 29 日仓库整理）合入了多会话分线、人格音色与分段 TTS、病娇执念模式、多人格沙箱隔离、管理页 Fluent UI 改版以及 QQ 自动回复闸门等全部最新能力；仓库仍只发布插件本体与配套 SFW 技能模板（不提供人格库、测试工具与 NSFW 技能）。

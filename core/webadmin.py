@@ -1363,6 +1363,7 @@ def _mem_key(plugin: Any, umo: str) -> str:
 
 
 def build_memory(plugin: Any, umo: str = "") -> dict:
+    from .memory.service import is_degraded_atom
     key = _mem_key(plugin, umo) if umo else ""
     atoms = []
     pending = 0
@@ -1373,11 +1374,12 @@ def build_memory(plugin: Any, umo: str = "") -> dict:
                     "id": a.id, "kind": a.kind, "ts": a.ts,
                     "hits": a.hits, "importance": a.importance,
                     "has_vec": bool(a.vec),
+                    "persona": a.persona or "",
                     "text": a.text,
                     "topics": (a.metadata or {}).get("topics") or [],
                     "facts": (a.metadata or {}).get("key_facts") or [],
                     "participants": (a.metadata or {}).get("participants") or [],
-                    "degraded": bool((a.metadata or {}).get("degraded")),
+                    "degraded": is_degraded_atom(a),
                 })
         except Exception as e:
             return {"error": repr(e)}
@@ -1530,6 +1532,51 @@ async def edit_memory_atom(plugin: Any, umo: str, atom_id: str,
         return {"key": key, "error": "missing_id"}
     got = await plugin.memory.edit_atom(key, aid, text)
     return {"key": key, **got}
+
+
+async def refix_memory_atoms(plugin: Any, umo: str,
+                             atom_ids: list | None = None) -> dict:
+    """重新量化降级记忆（或指定 id 的记忆）：重跑总结器、重算向量与图谱。"""
+    from .memory.service import is_degraded_atom
+    key = _mem_key(plugin, umo)
+    if not key:
+        return {"key": "", "error": "missing_umo"}
+    req_ids = [str(i).strip() for i in (atom_ids or []) if str(i or "").strip()]
+    all_atoms = list(plugin.memory.store.load(key))
+    if req_ids:
+        id_set = set(req_ids)
+        targets = [a for a in all_atoms if a.id in id_set]
+    else:
+        targets = [a for a in all_atoms if is_degraded_atom(a)]
+    if not targets:
+        return {"key": key, "fixed": 0, "failed": 0, "requested": len(req_ids)}
+
+    p_desc_fn = getattr(plugin, "_persona_desc", None)
+    w_role_fn = getattr(plugin, "_world_role", None)
+    t1_fn = getattr(plugin, "_tier1_uids_for", None)
+    t1_uids = t1_fn(umo) if callable(t1_fn) else set()
+
+    fixed = failed = 0
+    errors: list[str] = []
+    for a in targets:
+        apid = str(a.persona or "")
+        pdesc = p_desc_fn(apid) if (apid and callable(p_desc_fn)) else ""
+        wrole = w_role_fn(apid) if (apid and callable(w_role_fn)) else ""
+        r = await plugin.memory.refix_atom(
+            key, a.id, umo=umo, persona_desc=pdesc,
+            tier_role=wrole, tier1_uids=t1_uids)
+        if r.get("error"):
+            failed += 1
+            errors.append(f"{a.id}: {r['error']}")
+        else:
+            fixed += 1
+    out: dict[str, Any] = {
+        "key": key, "fixed": fixed, "failed": failed,
+        "requested": len(targets), "errors": errors[:5],
+    }
+    if len(targets) == 1 and fixed == 0 and errors:
+        out["error"] = errors[0]
+    return out
 
 
 # ---------------------------------------------------------------- 图谱
@@ -3410,6 +3457,25 @@ def register(plugin: Any) -> list[str]:
             plugin, str(d.get("umo", "")), str(d.get("id", "")),
             str(d.get("text", ""))))
 
+    async def memory_refix(payload: dict | None = None):
+        d = await _payload(payload)
+        ids = d.get("ids")
+        if isinstance(ids, str):
+            ids = [i for i in ids.split(",") if i.strip()]
+        umo = str(d.get("umo", ""))
+        inst = str(d.get("inst") or _q("inst") or "")
+        if not inst and umo and hasattr(plugin, "mem_inst_of"):
+            inst = plugin.mem_inst_of(umo)
+        use_fn = getattr(plugin, "use_inst", None)
+        end_fn = getattr(plugin, "end_inst", None)
+        tok = use_fn(inst, umo=umo) if callable(use_fn) else None
+        try:
+            return await _wrap(lambda: refix_memory_atoms(
+                plugin, umo, ids or []))
+        finally:
+            if tok is not None and callable(end_fn):
+                end_fn(tok)
+
     async def groups_assign(payload: dict | None = None):
         d = await _payload(payload)
         umos = d.get("umos")
@@ -3722,6 +3788,8 @@ def register(plugin: Any) -> list[str]:
         "按 id 删除某会话的若干条记忆（连带其图谱条目）")
     add("/memory/edit", memory_edit, ["POST"],
         "改写单条记忆的正文（重算向量并重建其图谱条目）")
+    add("/memory/refix", memory_refix, ["POST"],
+        "重新量化降级（未完成总结）的记忆条目")
     add("/graph", graph, ["GET"], "知识图谱子图（可视化用）")
     add("/graph/node", graph_node, ["GET"], "图谱节点详情（邻居/条目）")
     add("/graph/search", graph_search_, ["GET"], "图谱路关键词检索")
