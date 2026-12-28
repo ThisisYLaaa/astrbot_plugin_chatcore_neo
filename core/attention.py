@@ -75,17 +75,33 @@ class AttentionManager:
             return
         mapping = {
             "bubble_base_prob": "bubble_base",
+            "bubble_base": "bubble_base",
             "active_max_prob": "active_cap",
+            "active_cap": "active_cap",
             "decay_minutes": "decay_minutes",
             "hard_trigger_boost": "hard_trigger_boost",
             "cool_down_seconds": "cool_down_seconds",
+            "no_action_backoff": "no_action_backoff",
+            "backoff_floor": "backoff_floor",
+            "followup_boost": "followup_boost",
+            "others_window_seconds": "others_window_seconds",
+            "others_density_threshold": "others_density_threshold",
         }
-        clean = {attr: params[key] for key, attr in mapping.items()
-                 if key in params and params[key] is not None}
+        clean: dict[str, Any] = {}
+        for key, attr in mapping.items():
+            if key in params and params[key] is not None and params[key] != "":
+                clean[attr] = params[key]
         if clean:
             self._overrides[umo] = clean
         else:
             self._overrides.pop(umo, None)
+
+    def sync_overrides(self, overrides: dict[str, dict]) -> None:
+        """用全量会话覆写表刷新内存覆盖（清旧表并逐条应用）。"""
+        self._overrides.clear()
+        for umo, params in (overrides or {}).items():
+            if isinstance(params, dict) and params:
+                self.set_group_override(str(umo), params)
 
     def clear_group_override(self, umo: str) -> None:
         self._overrides.pop(umo, None)
@@ -100,7 +116,7 @@ class AttentionManager:
     def _state(self, umo: str) -> dict:
         s = self._states.get(umo)
         if s is None:
-            s = {"last_interaction_ts": time.time(), "boosts": [],
+            s = {"last_interaction_ts": 0.0, "boosts": [],
                  "last_reply_ts": 0.0, "soft_misses": 0, "others_ts": []}
             self._states[umo] = s
         return s
@@ -134,9 +150,9 @@ class AttentionManager:
     def record_others_message(self, umo: str) -> None:
         s = self._state(umo)
         now = time.time()
+        win = max(1.0, float(self._param(umo, "others_window_seconds", self.others_window_seconds)))
         s["others_ts"].append(now)
-        s["others_ts"] = [t for t in s["others_ts"]
-                          if now - t <= self.others_window_seconds]
+        s["others_ts"] = [t for t in s["others_ts"] if now - t <= win]
 
     def bump_probability(self, umo: str, amount: float) -> None:
         """固定量抬升活跃度（隐性意图命中等场景用）。"""
@@ -164,36 +180,44 @@ class AttentionManager:
                     return 1.0
         return 1.0
 
-    def _read_air_multiplier(self, s: dict, now: float) -> float:
-        s["others_ts"] = [t for t in s["others_ts"]
-                          if now - t <= self.others_window_seconds]
-        dense = len(s["others_ts"]) >= self.others_density_threshold
+    def _read_air_multiplier(self, s: dict, now: float, umo: str = "") -> float:
+        win = max(1.0, float(self._param(umo, "others_window_seconds", self.others_window_seconds))) if umo else self.others_window_seconds
+        thr = max(1, int(self._param(umo, "others_density_threshold", self.others_density_threshold))) if umo else self.others_density_threshold
+        f_boost = max(0.0, float(self._param(umo, "followup_boost", self.followup_boost))) if umo else self.followup_boost
+        ra_factor = max(0.0, min(1.0, float(self.read_air_factor)))
+        s["others_ts"] = [t for t in s["others_ts"] if now - t <= win]
+        dense = len(s["others_ts"]) >= thr
         last_reply = s.get("last_reply_ts", 0.0)
         followup = last_reply > 0 and now - last_reply <= self.followup_window_seconds
         if followup:
-            return 1.0 + self.followup_boost
+            return 1.0 + f_boost
         if dense:
-            return self.read_air_factor
+            return ra_factor
         return 1.0
 
     # ------------------------------------------------------------ 主接口
     def current_probability(self, umo: str, now: float | None = None) -> float:
         s = self._state(umo)
         now = now if now is not None else time.time()
-        cd = self._param(umo, "cool_down_seconds", self.cool_down_seconds)
+        cd = max(0.0, float(self._param(umo, "cool_down_seconds", self.cool_down_seconds)))
         if now - s["last_reply_ts"] < cd:
             return 0.0
-        idle_min = (now - s["last_interaction_ts"]) / 60.0
-        bubble = self._param(umo, "bubble_base", self.bubble_base)
-        cap = self._param(umo, "active_cap", self.active_cap)
-        decay = self._param(umo, "decay_minutes", self.decay_minutes)
-        base = bubble + (cap - bubble) * math.exp(-DECAY_FACTOR * idle_min / decay)
+        bubble = max(0.0, min(1.0, float(self._param(umo, "bubble_base", self.bubble_base))))
+        cap = max(bubble, min(1.0, float(self._param(umo, "active_cap", self.active_cap))))
+        decay = max(0.1, float(self._param(umo, "decay_minutes", self.decay_minutes)))
+        last_inter = float(s.get("last_interaction_ts") or 0.0)
+        if last_inter <= 0.0:
+            base = bubble
+        else:
+            idle_min = max(0.0, (now - last_inter) / 60.0)
+            base = bubble + (cap - bubble) * math.exp(-DECAY_FACTOR * idle_min / decay)
         base += sum(b["value"] * self._decay((now - b["ts"]) / 60.0, umo)
                     for b in s["boosts"])
-        backoff = max(self.backoff_floor,
-                      self.no_action_backoff ** s["soft_misses"])
+        b_floor = max(0.0, min(1.0, float(self._param(umo, "backoff_floor", self.backoff_floor))))
+        b_coef = max(0.0, min(1.0, float(self._param(umo, "no_action_backoff", self.no_action_backoff))))
+        backoff = max(b_floor, b_coef ** s["soft_misses"])
         prob = base * backoff * self._time_multiplier(now) \
-            * self._read_air_multiplier(s, now)
+            * self._read_air_multiplier(s, now, umo)
         return max(0.0, min(cap, prob))
 
     def should_respond(self, umo: str, now: float | None = None) -> bool:
@@ -207,19 +231,25 @@ class AttentionManager:
         """
         s = self._state(umo)
         now = time.time()
-        cd = self._param(umo, "cool_down_seconds", self.cool_down_seconds)
+        cd = max(0.0, float(self._param(umo, "cool_down_seconds", self.cool_down_seconds)))
         in_cd = now - s["last_reply_ts"] < cd
-        idle_min = (now - s["last_interaction_ts"]) / 60.0
-        bubble = self._param(umo, "bubble_base", self.bubble_base)
-        cap = self._param(umo, "active_cap", self.active_cap)
-        decay = self._param(umo, "decay_minutes", self.decay_minutes)
-        base = bubble + (cap - bubble) * math.exp(-DECAY_FACTOR * idle_min / decay)
+        bubble = max(0.0, min(1.0, float(self._param(umo, "bubble_base", self.bubble_base))))
+        cap = max(bubble, min(1.0, float(self._param(umo, "active_cap", self.active_cap))))
+        decay = max(0.1, float(self._param(umo, "decay_minutes", self.decay_minutes)))
+        last_inter = float(s.get("last_interaction_ts") or 0.0)
+        if last_inter <= 0.0:
+            idle_min = -1.0
+            base = bubble
+        else:
+            idle_min = max(0.0, (now - last_inter) / 60.0)
+            base = bubble + (cap - bubble) * math.exp(-DECAY_FACTOR * idle_min / decay)
         boosts = sum(b["value"] * self._decay((now - b["ts"]) / 60.0, umo)
                      for b in s["boosts"])
-        backoff = max(self.backoff_floor,
-                      self.no_action_backoff ** s["soft_misses"])
+        b_floor = max(0.0, min(1.0, float(self._param(umo, "backoff_floor", self.backoff_floor))))
+        b_coef = max(0.0, min(1.0, float(self._param(umo, "no_action_backoff", self.no_action_backoff))))
+        backoff = max(b_floor, b_coef ** s["soft_misses"])
         tm = self._time_multiplier(now)
-        ra = self._read_air_multiplier(s, now)
+        ra = self._read_air_multiplier(s, now, umo)
         return {
             "probability": round(self.current_probability(umo, now), 4),
             "in_cooldown": in_cd,
@@ -229,6 +259,11 @@ class AttentionManager:
             "read_air": round(ra, 3),
             "soft_misses": s["soft_misses"],
             "others_recent": len(s["others_ts"]),
+            "overridden": umo in self._overrides,
+            "effective_bubble_base": round(bubble, 4),
+            "effective_active_cap": round(cap, 4),
+            "effective_cooldown": round(cd, 1),
+            "effective_decay": round(decay, 2),
         }
 
     def snapshot(self) -> list[dict]:

@@ -14,14 +14,46 @@
 from __future__ import annotations
 
 import random
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any
+
+_REMINDER_TAG_RE = re.compile(r"<\s*(/?\s*system_reminder)\s*>", re.IGNORECASE)
+_LINE_CTRL_RE = re.compile(r"[\r\n\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+")
+
+
+def _flatten_line(text: Any) -> str:
+    """将换行与控制字符折平为空格，并中和伪造系统提醒标签。"""
+    s = _LINE_CTRL_RE.sub(" ", str(text or ""))
+    s = _REMINDER_TAG_RE.sub(r"＜\1＞", s)
+    return " ".join(s.split())
 
 # ---------------------------------------------------------------- 戳一戳
 
 POKE_NOTICE = "（对方戳了你一下）"
 DEFAULT_POKE_TEXT = "别戳我啦~"
+
+
+def build_poke_notice(event: Any, sender_name: str = "") -> str:
+    """结合发起人昵称与 OneBot 拍一拍文案构造自然的戳一戳提示。"""
+    who = _flatten_line(sender_name) or "对方"
+    action = ""
+    suffix = ""
+    try:
+        raw = getattr(getattr(event, "message_obj", None), "raw_message", None)
+        if isinstance(raw, dict):
+            action = _flatten_line(raw.get("action") or "")
+            suffix = _flatten_line(raw.get("suffix") or "")
+    except Exception:
+        pass
+    if action or suffix:
+        act = action or "戳了戳"
+        # OneBot 常见 action="拍了拍" / "戳了戳"，suffix="的头" / "的脸"
+        return f"（{who}{act}你{suffix}）"
+    if sender_name and who != "对方":
+        return f"（{who}戳了你一下）"
+    return POKE_NOTICE
 
 
 @dataclass
@@ -214,8 +246,12 @@ def build_quote_block(info: QuoteInfo) -> str:
     """把被引用内容折成一段提示，附在动态段里。"""
     if info is None or not info.text.strip():
         return ""
-    who = f"{info.sender}：" if info.sender else ""
-    return f"# 被引用的消息\n{who}{info.text.strip()}"
+    safe_sender = _flatten_line(info.sender)
+    safe_text = _flatten_line(info.text)
+    if not safe_text:
+        return ""
+    who = f"{safe_sender}：" if safe_sender else ""
+    return f"# 被引用的消息\n{who}{safe_text}"
 
 
 # ---------------------------------------------------------------- 连续消息合并
@@ -238,15 +274,13 @@ class PendingBatch:
 
 
 class MergeGate:
-    """连续消息合并闸门。
+    """连续消息合并闸门（按会话 + 说话人 uid 隔离）。
 
     工作方式（**不阻塞、不延迟**，只做"合并说明"）：
-      * 同一个会话在 `window` 秒内到达的多条消息会被记成一批
+      * 同一会话内**同一说话人**在 `window` 秒内到达的多条非空消息会被记成一批
+      * 不同群友穿插发言各自独立建桶，绝不把 A 的话并到 B 头上
       * 本轮的动态段里附上一句"用户连发了几条，一并回应"
-      * 已回复过的批次不再重复拼接
-
-    之所以不做"等服务端攒够再发"：那会引入人为延迟，
-    用户发一句等 2 秒才收到回应，体验反而更差。
+      * 已回复或已超时的批次不再重复拼接
     """
 
     def __init__(self, *, enabled: bool = True, window: float = 8.0,
@@ -255,45 +289,106 @@ class MergeGate:
         self.window = max(0.5, window)
         self.min_count = max(2, int(min_count))
         self.notice = (notice or "").strip() or MERGE_NOTICE_DEFAULT
-        self._batches: dict[str, PendingBatch] = {}
+        self._batches: dict[tuple[str, str], PendingBatch] = {}
         self.stats = {"batches": 0, "notices": 0}
 
-    def note(self, umo: str, text: str, now: float | None = None) -> int:
-        """记一条消息，返回当前批次大小。"""
+    @staticmethod
+    def _key(umo: str, uid: str = "") -> tuple[str, str]:
+        return (str(umo or ""), str(uid or ""))
+
+    def _is_expired(self, b: PendingBatch, now: float | None) -> bool:
+        if now is not None:
+            return (float(now) - b.last_ts) > self.window
+        # 仅当时间戳为真实 epoch 时自动按当前墙钟判定过期，兼容单测里的模拟时间戳 (如 1.0)
+        if b.last_ts > 1_000_000_000:
+            return (time.time() - b.last_ts) > self.window
+        return False
+
+    def note(self, umo: str, text: str, now: float | None = None,
+             *, uid: str = "") -> int:
+        """记一条非空消息，返回当前说话人在该会话的批次大小。"""
         if not self.enabled:
             return 1
-        now = now if now is not None else time.time()
-        b = self._batches.get(umo)
+        key = self._key(umo, uid)
+        clean = (text or "").strip()
+        if not clean:
+            b = self._batches.get(key)
+            return b.size if b else 0
+        now = float(now) if now is not None else time.time()
+        b = self._batches.get(key)
         if b is None or (now - b.last_ts) > self.window:
             b = PendingBatch(texts=[], first_ts=now, last_ts=now)
-            self._batches[umo] = b
+            self._batches[key] = b
             self.stats["batches"] += 1
-        b.texts.append(text or "")
+        b.texts.append(clean)
         b.last_ts = now
         return b.size
 
-    def take_notice(self, umo: str) -> str:
-        """取出并消费合并提示（同一批只提示一次）。"""
+    def take_notice(self, umo: str, *, uid: str | None = None,
+                    now: float | None = None) -> str:
+        """取出并消费合并提示（显式传入 uid 时严格只取该说话人的桶）。"""
         if not self.enabled:
             return ""
-        b = self._batches.get(umo)
-        if b is None or b.size < self.min_count:
+        umo_s = str(umo or "")
+        if uid is not None:
+            key = self._key(umo_s, uid)
+            b = self._batches.get(key)
+        else:
+            key = self._key(umo_s, "")
+            b = self._batches.get(key)
+            if b is None:
+                cands = [(k, v) for k, v in self._batches.items() if k[0] == umo_s]
+                if not cands:
+                    return ""
+                key, b = max(cands, key=lambda kv: kv[1].last_ts)
+        if b is None:
             return ""
-        body = "\n".join(f"- {t}" for t in b.texts if t.strip())
-        self._batches.pop(umo, None)
+        if self._is_expired(b, now):
+            self._batches.pop(key, None)
+            return ""
+        items = [_flatten_line(t) for t in b.texts if _flatten_line(t)]
+        if len(items) < self.min_count:
+            return ""
+        body = "\n".join(f"- {t}" for t in items)
+        self._batches.pop(key, None)
         self.stats["notices"] += 1
         return f"# 用户连发消息\n{self.notice}\n{body}"
 
-    def peek(self, umo: str) -> int:
-        b = self._batches.get(umo)
-        return b.size if b else 0
+    def peek(self, umo: str, *, uid: str | None = None) -> int:
+        umo_s = str(umo or "")
+        if uid is not None:
+            b = self._batches.get(self._key(umo_s, uid))
+            return b.size if b else 0
+        return sum(b.size for k, b in self._batches.items() if k[0] == umo_s)
 
-    def cancel(self, umo: str) -> None:
-        """丢弃某会话待合并的批次（供 /reset 清上下文，避免 reset 后仍提示连发）。"""
-        self._batches.pop(umo, None)
+    def cancel(self, umo: str, *, uid: str | None = None) -> None:
+        """丢弃某会话（或指定说话人）的待合并批次。"""
+        umo_s = str(umo or "")
+        if uid is not None:
+            self._batches.pop(self._key(umo_s, uid), None)
+            return
+        for k in [k for k in self._batches if k[0] == umo_s]:
+            self._batches.pop(k, None)
+
+    def mark_replied(self, umo: str, *, uid: str = "", text: str = "") -> None:
+        """回复完成后清理对应说话人的已回应消息，避免 8s 内追问重复合并。"""
+        key = self._key(umo, uid)
+        b = self._batches.get(key)
+        if b is None:
+            return
+        norm = _flatten_line(text)
+        if not norm:
+            self._batches.pop(key, None)
+            return
+        for i in range(len(b.texts) - 1, -1, -1):
+            if _flatten_line(b.texts[i]) == norm:
+                b.texts.pop(i)
+                break
+        if not b.texts:
+            self._batches.pop(key, None)
 
     def sweep(self, now: float | None = None) -> int:
-        now = now if now is not None else time.time()
+        now = float(now) if now is not None else time.time()
         dead = [k for k, b in self._batches.items()
                 if now - b.last_ts > self.window * 4]
         for k in dead:

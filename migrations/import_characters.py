@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -45,7 +46,7 @@ REPORT = Path(__file__).resolve().parent / "characters_import_report.json"
 # 旧环境数据根的候选（目录被重命名过：.astrbot → obslete-.astrbot）
 _OLD_CANDIDATES = (
     LEGACY_DATA_DIR,
-    Path(r"I:\Program Files\AstrBot\Astrbot_Env\obslete-.astrbot\data"),
+    Path(os.environ.get("CHATCORE_OLD_DATA", "")),
 )
 _PLUGIN_SUBPATH = Path("plugin_data") / "astrbot_plugin_strinova_news" / "roles.json"
 

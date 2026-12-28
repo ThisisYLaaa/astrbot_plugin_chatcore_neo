@@ -224,6 +224,17 @@ class PersonaDoc:
             return None
         return self.dir / rel
 
+    @property
+    def supports_yandere(self) -> bool:
+        """是否已为该人格量身定制专属病娇/重女档位（存在且非空 `tier.yandere.md`）。"""
+        yp = self.tier_path("yandere")
+        if yp is None or not yp.is_file():
+            return False
+        try:
+            return yp.stat().st_size > 0
+        except OSError:
+            return False
+
     def effective_inject(self, section_id: str) -> str:
         """章节的实际注入策略：覆盖 > 注册表默认 > 文档默认。
 

@@ -187,3 +187,24 @@ class ExtractedGraph:
 
     def is_empty(self) -> bool:
         return not self.nodes and not self.entries
+
+
+_NSFW_TRUE = frozenset({"true", "1", "yes", "on"})
+
+
+def is_nsfw_entry(entry: Any) -> bool:
+    """判断图谱条目是否携带 NSFW 标记（放在 model.py 避免与 core.memory 循环依赖）。"""
+    if isinstance(entry, dict):
+        md = entry.get("metadata") if "metadata" in entry else entry
+    else:
+        md = getattr(entry, "metadata", None) or {}
+    if not isinstance(md, dict):
+        return False
+    val = md.get("nsfw")
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    if isinstance(val, str):
+        return val.strip().lower() in _NSFW_TRUE
+    return False

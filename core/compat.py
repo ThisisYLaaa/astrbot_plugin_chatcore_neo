@@ -182,7 +182,7 @@ class EventTemplateStore:
                 mt_name = ""
 
         # **必须用 get_platform_id()**：UMO 的第一段是 platform_meta.**id**
-        # （本机 name='aiocqhttp' 而 id='Banyan'，UMO 里出现的是 Banyan）。
+        # （本机 name='aiocqhttp' 而 id='BotA'，UMO 里出现的是 BotA）。
         # 旧实现读 getattr(event,"platform") 拿到的是整个 PlatformMetadata
         # 的 repr，导致重建出来的 UMO 完全对不上。
         tpl = EventTemplate(
@@ -247,6 +247,83 @@ def gutoken_text(event: Any) -> str:
 def should_skip_side_effects(event: Any) -> bool:
     """是否应当跳过一切副作用（状态更新/记忆写入/日志）。"""
     return is_gutoken(event)
+
+
+def is_background_wakeup(event: Any, req: Any = None) -> bool:
+    """是否为框架唤醒事件（定时任务/后台任务/子代理回传）—— 这类回合才需要交付工具。
+
+    判定靠 `AgentWakeupEvent.event_kind == "agent_wakeup"`
+    （`astrbot/core/platform/agent_wakeup_event.py`）。**不要**去读
+    `wakeup_source`：那个属性在框架里根本不存在，真实字段叫 `source`
+    （`cron` / `background_task` / `plugin`）。写错属性名的后果不是报错，而是
+    静默判成"普通对话" → 定时任务那轮的工具被剥掉，模型只能回一句
+    "Task complete"，用户什么也收不到。
+
+    三种唤醒来源都要保留工具：它们的提示词明写「只有经
+    `send_message_to_user` 发出的内容才会送达用户」。
+    """
+    try:
+        if getattr(event, "event_kind", "") == "agent_wakeup":
+            return True
+        src = str(getattr(event, "source", "") or "").strip()
+        if src in ("cron", "background_task"):
+            return True
+        if callable(getattr(event, "get_extra", None)):
+            # AstrBot v4.30 active_event_registry.get_background_stop_signal() 会给
+            # 每条普通用户消息都挂上 asyncio.Event()，不能拿 `_background_stop_signal`
+            # 当唤醒标记，否则普通对话永远剥不掉 `send_message_to_user`。
+            if event.get_extra("cron_job") or event.get_extra("_subagent_wakeup"):
+                return True
+    except Exception:
+        pass
+    if req is not None:
+        parts = list(getattr(req, "extra_user_content_parts", None) or [])
+        prompt = str(getattr(req, "prompt", "") or "")
+        for text in [prompt, *(getattr(p, "text", "") for p in parts)]:
+            if isinstance(text, str) and (
+                "# CRON JOB CONTEXT" in text or "# BACKGROUND TASK CONTEXT" in text
+            ):
+                return True
+    return False
+
+
+def strip_redundant_delivery_tools(event: Any, req: Any) -> bool:
+    """普通对话回合移除 `send_message_to_user`。
+
+    为什么必须剥（2026-12-11 蕾米埃尔「脏内容」实测）：
+    该工具走 `prepare_tool_output` → `context.send_message`，**直接对平台发送**
+    （框架 `core/astr_agent_runtime/tools/message_tools.py`），完全绕开
+    `result_decorate` / 本插件的 `on_decorating_result`。于是模型从那根管子
+    吐出的原文里，`【reply:300000001】` 这种协议标记没人剥，用户看到的就是
+    带标记的脏正文；同时它还会与同一轮的真回复各发一次，变成"重复总结"。
+
+    唤醒回合（cron / background_task / 子代理回传）必须保留：那边的提示词
+    明写「只有经 `send_message_to_user` 发出的内容才送达用户」。
+
+    只在"工具确实被移除"时返回 True，调用方据此打日志。
+    """
+    if req is None or is_background_wakeup(event, req):
+        return False
+    ft = getattr(req, "func_tool", None)
+    if ft is None:
+        return False
+    get_tool = getattr(ft, "get_tool", None)
+    if callable(get_tool):
+        if get_tool("send_message_to_user") is None:
+            return False
+    elif not any(getattr(t, "name", None) == "send_message_to_user"
+                 for t in (getattr(ft, "tools", None) or [])):
+        return False
+    remove = getattr(ft, "remove_tool", None)
+    if callable(remove):
+        remove("send_message_to_user")
+        return True
+    tools = getattr(ft, "tools", None)
+    if isinstance(tools, list):
+        ft.tools = [t for t in tools
+                    if getattr(t, "name", None) != "send_message_to_user"]
+        return True
+    return False
 
 
 async def reenter_pipeline(event: Any, *, context: Any = None,

@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -35,9 +36,9 @@ from core.paths import PERSONAS_DIR  # noqa: E402
 from core.persona import model as P  # noqa: E402
 from core.persona import render as R  # noqa: E402
 
-BASELINE_JSON = Path(r"I:\Program Files\AstrBot\.chatcore_neo_work\baseline\baseline.json")
+BASELINE_JSON = Path(os.environ.get("CHATCORE_BASELINE", ""))
 BASELINE_DIR = BASELINE_JSON.parent
-OLD_SKILLS = Path(r"I:\Program Files\AstrBot\Astrbot_Env\.astrbot\data\skills")
+OLD_SKILLS = Path(os.environ.get("CHATCORE_OLD_SKILLS", ""))
 REPORT = Path(__file__).resolve().parent / "verify_against_baseline_report.json"
 
 SCENARIO_ARGS = {
@@ -88,7 +89,7 @@ def reproduce_framework_cache_bug() -> dict:
     """
     out: dict = {"reproduced": False}
     try:
-        sys.path.insert(0, r"I:\Program Files\AstrBot\.chatcore_neo_work")
+        sys.path.insert(0, os.environ.get("CHATCORE_BASELINE_WORKDIR", ""))
         import importlib
         be = importlib.import_module("baseline_extract")
         ns = be.load_old_namespace()

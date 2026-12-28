@@ -21,7 +21,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
-from .model import GraphEntry
+from .model import GraphEntry, is_nsfw_entry
 
 RRF_K = 60
 
@@ -44,6 +44,7 @@ class GraphResult:
     content: str
     metadata: dict[str, Any] = field(default_factory=dict)
     score_breakdown: dict[str, float] = field(default_factory=dict)
+    created_ts: float = 0.0
 
     @property
     def doc_id(self) -> int:
@@ -93,7 +94,8 @@ class GraphRetriever:
     # ------------------------------------------------------------ 向量路
     def _vector_search(self, query_vec: list[float], k: int, *,
                        session_id: str | None, persona_id: str | None,
-                       strict_persona_id: str | None = None
+                       strict_persona_id: str | None = None,
+                       exclude_nsfw: bool = False
                        ) -> list[tuple[GraphEntry, float]]:
         if not query_vec:
             return []
@@ -101,6 +103,8 @@ class GraphRetriever:
         out: list[tuple[GraphEntry, float]] = []
         for e in self.store.entries.values():
             if not e.vec:
+                continue
+            if exclude_nsfw and is_nsfw_entry(e):
                 continue
             if session_id and e.session_id and e.session_id != session_id:
                 continue
@@ -121,7 +125,8 @@ class GraphRetriever:
                      persona_id: str | None = None,
                      prefer_persona: str | None = None,
                      other_factor: float = 1.0,
-                     strict_persona: bool = False) -> list[GraphResult]:
+                     strict_persona: bool = False,
+                     exclude_nsfw: bool = False) -> list[GraphResult]:
         """图谱路检索。
 
         人格策略（默认不改变旧行为）：
@@ -139,7 +144,8 @@ class GraphRetriever:
         kw = self.store.bm25_search(query, max(k * 2, k),
                                     session_id=session_id,
                                     persona_id=persona_id,
-                                    strict_persona_id=strict_id)
+                                    strict_persona_id=strict_id,
+                                    exclude_nsfw=exclude_nsfw)
         vec: list[tuple[GraphEntry, float]] = []
         if self.embedder is not None and getattr(self.embedder, "available", False):
             try:
@@ -149,7 +155,8 @@ class GraphRetriever:
                 vec = self._vector_search(qv, max(k * 2, k),
                                           session_id=session_id,
                                           persona_id=persona_id,
-                                          strict_persona_id=strict_id)
+                                          strict_persona_id=strict_id,
+                                          exclude_nsfw=exclude_nsfw)
             except Exception as e:
                 self.stats["last_error"] = repr(e)
 
@@ -220,6 +227,7 @@ class GraphRetriever:
                 entry_key=key, final_score=final, rrf_score=rrf_score,
                 keyword_score=kw_map.get(key), vector_score=vec_map.get(key),
                 content=e.content, metadata=meta,
+                created_ts=created,
                 score_breakdown={
                     "graph_rrf_normalized": round(rrf_norm, 4),
                     "graph_importance": round(importance, 4),

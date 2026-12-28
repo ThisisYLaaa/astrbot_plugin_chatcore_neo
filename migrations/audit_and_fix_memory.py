@@ -25,11 +25,11 @@
 
 用法示例
 --------
-    # 1. 对 Banyan 实例的 ADOFAI_Banyan 会话做干跑质检 + 生成重写预览
-    python migrations/audit_and_fix_memory.py --inst Banyan --umo ADOFAI_Banyan
+    # 1. 对 BotA 实例的 BotA:GroupMessage:200000001 会话做干跑质检 + 生成重写预览
+    python migrations/audit_and_fix_memory.py --inst BotA --umo BotA:GroupMessage:200000001
 
     # 2. 按预览 JSON 真正写库（会先备份）
-    python migrations/audit_and_fix_memory.py --inst Banyan --apply-from _scratch/memory_audit_Banyan.json
+    python migrations/audit_and_fix_memory.py --inst BotA --apply-from memory_audit_BotA.json
 """
 from __future__ import annotations
 
@@ -685,8 +685,8 @@ def write_preview_md(path: Path, inst: str, umo: str, total: int,
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="分批质检并修复长期记忆")
-    ap.add_argument("--inst", default="Banyan", help="实例名（默认 Banyan）")
-    ap.add_argument("--umo", default="ADOFAI_Banyan", help="指定 UMO（空=该实例全部）")
+    ap.add_argument("--inst", default="", help="实例名（如 BotA）")
+    ap.add_argument("--umo", default="", help="指定 UMO（空=该实例全部）")
     ap.add_argument("--model", default=DEFAULT_MODEL, help=f"模型 id（默认 {DEFAULT_MODEL}）")
     ap.add_argument("--audit-batch", type=int, default=8, help="质检每批条数")
     ap.add_argument("--rewrite-batch", type=int, default=4, help="重写每批条数")

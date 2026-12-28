@@ -5,6 +5,7 @@
 `graph_entries` / `graph_entry_nodes`），但存储改为纯 JSON + 内存倒排索引。
 """
 
+from .explore import explore_memory_graph  # noqa: F401
 from .extract import GraphExtractor, extract_into  # noqa: F401
 from .model import (ExtractedGraph, GraphEdge, GraphEntry,  # noqa: F401
                     GraphNode, canonicalize, dedupe)
@@ -17,4 +18,5 @@ __all__ = [
     "GraphStore", "tokenize",
     "GraphExtractor", "extract_into",
     "GraphRetriever", "GraphResult", "rrf_fuse",
+    "explore_memory_graph",
 ]

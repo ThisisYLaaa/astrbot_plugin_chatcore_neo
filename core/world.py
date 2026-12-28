@@ -232,7 +232,8 @@ def tool_world_read(path: str, start: int = 1, end: int = 0) -> str:
 
 WORLD_HINT_LINE = (
     "# 世界观资料\n"
-    "需要设定细节时用 world_search 检索、world_read 读取，不要凭印象编造。"
+    "知识库 `astr_kb_search` 收录了《明日方舟》《终末地》《绝区零》《崩铁》《卡拉彼丘》的详尽世界观、主线剧情、阵营与角色档案；"
+    "需要设定或剧情细节时优先调用 `astr_kb_search`（传简短关键词），必要时再辅以 `world_search` / `world_read` 或联网检索，不要凭印象编造。"
 )
 
 

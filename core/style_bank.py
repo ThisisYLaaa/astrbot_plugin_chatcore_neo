@@ -35,7 +35,7 @@ from typing import Any
 #: 用到、不给词就永远命中不了的标签（镜头/挑逗/观众/请求/困倦/黏）。
 #: 同一个词可以命中多个标签（「脸红」既是情绪也是羞耻），这是有意的。
 DEFAULT_TAGS: dict[str, tuple[str, ...]] = {
-    "亲吻": ("亲吻", "亲了", "亲上", "接吻", "吻", "唇", "嘴唇", "含着"),
+    "亲吻": ("亲吻", "亲了", "亲上", "亲我", "亲你", "亲亲", "接吻", "吻", "唇", "嘴唇", "含着"),
     "过程": ("过程", "推进", "插入", "抽送", "进入", "律动", "动作", "节奏",
              "一下一下", "撞"),
     "高潮": ("高潮", "去了", "忍不住", "顶点", "到顶", "缴械", "崩了", "绷紧"),
@@ -260,6 +260,45 @@ def render(bank: Any, picks: list[dict], max_chars: int = 900) -> str:
     if room <= 0:
         return card
     return build(lex[:room].rstrip(), [])
+
+
+def render_static(bank: Any, max_chars: int = 900) -> str:
+    """只渲染稳定段部分（风格卡 + 用词替换表），绝不随每轮用户消息变化。"""
+    return render(bank, [], max_chars=max_chars)
+
+
+def render_exemplars(picks: list[dict], max_chars: int = 450) -> str:
+    """只渲染按本轮标签选出的风格样例，供放入动态段（不破坏前缀缓存）。"""
+    lines: list[str] = []
+    n = 0
+    for x in (picks or []):
+        if not isinstance(x, dict):
+            continue
+        t = str(x.get("text") or "").strip()
+        if not t:
+            continue
+        n += 1
+        lines.append(f"（{n}）{t}")
+    if not lines:
+        return ""
+    try:
+        cap = int(max_chars)
+    except (TypeError, ValueError):
+        cap = 450
+    out = EXEMPLAR_HEADER + "\n" + "\n".join(lines)
+    if cap <= 0 or len(out) <= cap:
+        return out
+    keep = list(lines)
+    while len(keep) > 1 and len(EXEMPLAR_HEADER + "\n" + "\n".join(keep)) > cap:
+        keep.pop()
+    out = EXEMPLAR_HEADER + "\n" + "\n".join(keep)
+    if len(out) <= cap:
+        return out
+    # 仅剩 1 条仍超长时，裁剪单条文本本身（不留空头）
+    room = cap - len(EXEMPLAR_HEADER) - 1
+    if room <= 6:
+        return ""
+    return EXEMPLAR_HEADER + "\n" + keep[0][: room - 1].rstrip() + "…"
 
 
 # ---------------------------------------------------------------- 概览

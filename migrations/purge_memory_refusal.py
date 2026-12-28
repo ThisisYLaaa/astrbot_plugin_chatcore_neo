@@ -21,7 +21,7 @@
     python migrations/purge_memory_refusal.py                 # 预演，只报告
     python migrations/purge_memory_refusal.py --apply         # 真的写回（先备份）
 
-    python migrations/purge_memory_refusal.py --instance Banyan --apply
+    python migrations/purge_memory_refusal.py --instance BotA --apply
     python migrations/purge_memory_refusal.py --list          # 只看有哪些实例
 
 安全
@@ -239,7 +239,7 @@ def _instances() -> list[Path]:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description="清理记忆/图谱/缓冲里的拒答声明（默认预演）")
-    ap.add_argument("--instance", default="", help="只处理某个实例（如 Banyan）")
+    ap.add_argument("--instance", default="", help="只处理某个实例（如 BotA）")
     ap.add_argument("--apply", action="store_true", help="真的写回")
     ap.add_argument("--list", action="store_true", help="只列实例")
     args = ap.parse_args(argv)

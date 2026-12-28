@@ -49,7 +49,7 @@ participants/session_id/source_window 全部保留）。
     python migrations/refix_degraded_memory.py --apply
 
     # 指定实例 / 指定条目 / 换模型
-    python migrations/refix_degraded_memory.py --inst Banyan --apply
+    python migrations/refix_degraded_memory.py --inst BotA --apply
     python migrations/refix_degraded_memory.py --ids <id1>,<id2> --apply
     python migrations/refix_degraded_memory.py --model "强强/deepseek-v4.1-flash"
 

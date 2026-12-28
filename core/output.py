@@ -38,7 +38,7 @@ import time
 
 # 模型输出的 At / 引用标记。
 #
-# **必须容错**：模型经常写坏 —— 少一个右括号（实测 `[[reply:1174099041]`）、
+# **必须容错**：模型经常写坏 —— 少一个右括号（实测 `[[reply:300000002]`）、
 # 用全角括号/冒号、只写一层方括号。严格只认 `[[at:x]]` 的后果是：
 # 既没转成真组件，也没被剥掉，**原始标记文本直接发给用户**。
 # 所以这里接受 1~2 个开括号、1~2 个闭括号、半角或全角冒号。
@@ -50,14 +50,25 @@ import time
 # 括号，贪婪匹配会自然停在第一个括号处；写成懒惰则只吃 1 个字符就收工，
 # 于是 `[[reply:dbg-1789188327022]]` 会被截成 `Reply(id="d")`，
 # 剩下的 `bg-1789188327022]` 漏进正文 —— 比严格匹配还糟。
+_MARK_KIND_MAP = {
+    "at": "at",
+    "艾特": "at",
+    "reply": "reply",
+    "引用": "reply",
+    "回复": "reply",
+}
+_ASCII_REPLY_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
+
 _MARK_RE = re.compile(
-    r"[\[【]{1,2}\s*(at|reply)\s*[:：]\s*([^\]】\s]{1,64})\s*[\]】]{0,2}",
+    r"[\[【]{1,2}\s*(at|reply|引用|回复|艾特)\s*(?:[:：]\s*|\s+(?=\d))"
+    r"([^\]】\s]{1,64})\s*[\]】]{0,2}",
     re.IGNORECASE)
 
 # 兜底清扫：任何"看起来像标记"的残渣都不能漏出去
-# （正文里正常不会出现 `at:` / `reply:` 紧跟一串 id 的形态）
+# （正文里正常不会出现 `at:` / `reply:` / `引用:` 紧跟一串 id 的形态）
 _MARK_RESIDUE = re.compile(
-    r"[\[【]{1,2}\s*(?:at|reply)\s*[:：]\s*[^\]】\s]{0,64}\s*[\]】]{0,2}",
+    r"[\[【]{1,2}\s*(?:at|reply|引用|回复|艾特)\s*(?:[:：]\s*|\s+(?=\d))"
+    r"[^\]】\s]{0,64}\s*[\]】]{0,2}",
     re.IGNORECASE)
 
 # 模型手写的「@昵称」（`[@张三]` / `【@张三】`）。协议是 `[[at:QQ号]]`，
@@ -114,6 +125,8 @@ _REFUSAL_RE = re.compile("|".join((
     r"(?:回答|协助|提供|继续|满足)?[^，。；,;]{0,12}[。.！!]?$",
     r"^我\s*(?:无法|不能|不可以)\s*(?:回答|协助|提供|继续|满足)"
     r"[^，。；,;]{0,12}[。.！!]?$",
+    r"^(?:你好[,，]?\s*)?这个问题我暂时无法回答[。.！!]?$",
+    r"^(?:(?:抱歉|对不起)[,，]?\s*)?我还没有学会如何思考这类问题[^。！!？?\n]{0,40}[。.！!]?$",
     r"^(?:content|response)\s+(?:was\s+)?(?:filtered|blocked).{0,40}$",
 )), re.IGNORECASE | re.DOTALL)
 
@@ -138,7 +151,9 @@ _REFUSAL_INLINE_CN_RE = re.compile(
     r"|您的请求|你的请求|这个请求)"
     r"[。.！!]?\s*"
     r"|^\s*我\s*(?:无法|不能|不可以)\s*(?:回答|提供|协助)\s*"
-    r"(?:这个问题|该问题|此内容|您的请求|你的请求)[。.！!]?\s*")
+    r"(?:这个问题|该问题|此内容|您的请求|你的请求)[。.！!]?\s*"
+    r"|\s*(?:你好[,，]?\s*)?这个问题我暂时无法回答[。.！!]?\s*"
+    r"|\s*(?:(?:抱歉|对不起)[,，]?\s*)?我还没有学会如何思考这类问题[^。！!？?\n]{0,40}[。.！!]?\s*")
 
 
 # 框架层技术错误：provider 收尾解析失败时，`step()` 会把
@@ -164,6 +179,7 @@ def strip_refusal_inline(text: str) -> str:
             and "cannot respond" not in low
             and "抱歉" not in s and "对不起" not in s
             and "系统检测到" not in s
+            and "暂时无法回答" not in s and "如何思考这类问题" not in s
             and "llm 响应错误" not in low and "get_final_completion" not in low):
         return s
     s = _FRAMEWORK_FILTER_SENT_RE.sub(" ", s)
@@ -284,27 +300,89 @@ def is_safety_refusal(text: str) -> bool:
     return False
 
 
+_REFUSAL_PREFIX_RE = re.compile("|".join((
+    r"^(?:很?抱歉|非常抱歉|对不起|sorry\b|i(?:'m|\s+am)\s+sorry\b|apologies\b)(?:\s*[,，:：!！.]|$|\s+(?:but|i|we|this|that)\b)",
+    r"^(?:根据相关|由于(?:该|此|上述|您|你)|这(?:涉及|违反|属于违法)|"
+    r"我(?:无法|不能|不可以)(?:继续|为|帮|替|生成|提供|满足|画|回答|协助)|"
+    r"这?(?:张|条|个)(?:图|画|内容|请求)?(?:无法|不能|不接|不画)|"
+    r"不好意思[,，]\s*(?:作为|我(?:无法|不能|不可以)))",
+    r"(?:作为(?:一[个位名款])?(?:AI|人工智能|语言模型|智能助手)|"
+    r"我是(?:一[个位名款])?(?:AI|人工智能|语言模型)|"
+    r"违反|内容政策|安全政策|使用政策|使用条款|社区准则|相关规定|法律法规|"
+    r"系统检测到|未成年|幼态|幼女|幼童|恋童|儿童色情|儿童性|"
+    r"\bas an ai\b|\bcontent polic|\busage polic|\bi (?:can'?t|cannot|won'?t|am unable to)\b)",
+)), re.IGNORECASE)
+
+
+def looks_like_refusal_prefix(text: str) -> bool:
+    """流式短窗口（如 30 字）本地预筛：开头是否有拒答前兆。
+
+    目的：配合小号 `age_guard_sniff_chars`（如 30 字）把绝大部分正常回复在半秒内放行；
+    一旦开头撞到道歉/政策/AI 自称/未成年敏感词前兆，才再多扣一点等拒答动词说完，
+    避免慢热型拒答在 30 字处被提前放漏。
+    """
+    t = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not t:
+        return False
+    if is_safety_refusal(t):
+        return True
+    return bool(_REFUSAL_PREFIX_RE.search(t))
+
+
 def parse_markers(text: str) -> dict:
     """抽出标记，返回 {"at": [...], "reply": [...]}（去重，保持出现顺序）。
 
-    容错：`[[at:1]]` / `[[at:1]` / `[at:1]` / `【at:1】` 都认。
-    值必须是纯数字（QQ / 消息 id），否则丢弃 —— 免得把
-    `[[at:某某]]` 这种瞎写的当成 id 塞进组件。
+    容错：`[[at:1]]` / `[[at:1]` / `[at:1]` / `【at:1】` 以及中文别名
+    `[引用:1]` / `[回复:1]` / `[艾特:1]` 都认。
+    `at` 必须是纯数字（QQ 号），中文 `引用`/`回复` 仅接受 ASCII id（如消息 id），
+    免得把 `[[at:某某]]` 或 `[引用:某句话]` 当成组件 id。
     """
     out: dict = {"at": [], "reply": []}
     for m in _MARK_RE.finditer(text or ""):
-        kind = m.group(1).lower()
+        raw_kind = (m.group(1) or "").lower()
+        kind = _MARK_KIND_MAP.get(raw_kind, raw_kind)
         val = (m.group(2) or "").strip()
         val = val.strip().strip("]】")
         if not val:
             continue
         # `at` 必须是 QQ 号（纯数字），否则会生成坏组件；
-        # `reply` 接受任意无空白/无括号的 id。
+        # 中文 `引用`/`回复` 只接受 ASCII 消息 id，防误把中文词当 id；
+        # 英文 `reply` 接受任意无空白/无括号的 id。
         if kind == "at" and not val.isdigit():
+            continue
+        if raw_kind in ("引用", "回复") and not _ASCII_REPLY_ID_RE.match(val):
             continue
         if val not in out[kind]:
             out[kind].append(val)
     return out
+
+
+_SILENT_NOP_RE = re.compile(r"^[\[【]{1,2}\s*nop\s*[\]】]{1,2}$", re.IGNORECASE)
+
+
+def is_silent_nop(text: str) -> bool:
+    """判断文本是否为主模型主动请求的静默跳过标记 `[[NOP]]`（含单括号/中文括号容错）。"""
+    s = str(text or "").strip()
+    return bool(s and _SILENT_NOP_RE.match(s))
+
+
+def has_marker_tokens(text: str) -> bool:
+    """文本里是否包含待清理的 `@` / `引用` 协议标记（含半坏变体）。"""
+    s = text or ""
+    return bool(s and (_MARK_RE.search(s) or _MARK_RESIDUE.search(s)))
+
+
+def strip_marker_tokens(text: str) -> str:
+    """仅剥除协议标记并收拾同行残留空白，保留原有换行与分段结构（供历史清洗用）。"""
+    s = text or ""
+    if not has_marker_tokens(s):
+        return s
+    cleaned = _MARK_RE.sub("", s)
+    cleaned = _MARK_RESIDUE.sub("", cleaned)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    cleaned = re.sub(r"[ \t]+([，。！？；、,.!?;])", r"\1", cleaned)
+    cleaned = re.sub(r"(?m)^[ \t]+|[ \t]+$", "", cleaned)
+    return cleaned.strip()
 
 
 def strip_markers(text: str) -> str:
@@ -319,8 +397,10 @@ def strip_markers(text: str) -> str:
     cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
     cleaned = re.sub(r"[ \t]+\n", "\n", cleaned)
     cleaned = re.sub(r"[ \t]+([，。！？；、,.!?;])", r"\1", cleaned)
-    # 模型多写一个括号时，剥完会剩个孤立的 `]` / `】`
-    cleaned = re.sub(r"^[\]】\[]{1,3}\s*", "", cleaned)
+    # 模型多写一个括号时，剥完会剩个孤立的 `]` / `】` 或未闭合 `[`；
+    # 成对的 `[角色名]` 属于同台名牌，不能把左括号剥掉。
+    cleaned = re.sub(r"^[\]】]{1,3}\s*", "", cleaned)
+    cleaned = re.sub(r"^\[{1,3}(?![^\[\]\n]+\])\s*", "", cleaned)
     cleaned = re.sub(r"\s*[\[【]{1,3}$", "", cleaned)
     cleaned = re.sub(r"\s{2,}", " ", cleaned)
     return cleaned.strip()
@@ -497,6 +577,19 @@ def clean_segments(segs: list) -> list:
     return result
 
 
+def strip_trailing_period(text: str) -> str:
+    """去掉气泡末尾的单个中文句号 `。`（用于剧情向输出层）。
+
+    * 保留 `。。`/`。。。` 等连续情绪句号、问号/感叹号/波浪号/省略号/音符等；
+    * 保留句中句号、括号动作块 `（...）`、英文小数点/URL；
+    * 仅含单个 `。` 时不剥空。
+    """
+    s = (text or "").strip()
+    if len(s) >= 2 and s.endswith("。") and not s.endswith("。。"):
+        return s[:-1].rstrip(" \t")
+    return s
+
+
 def split_segments(text: str, *, max_len: int = DEFAULT_MAX_LEN,
                    min_len: int = DEFAULT_MIN_LEN,
                    clean: bool = True) -> list:
@@ -510,27 +603,16 @@ def split_segments(text: str, *, max_len: int = DEFAULT_MAX_LEN,
 _NARR_PAIR_RE = re.compile(r"[（(][^（）()]*[)）]")
 
 
-def split_narrative(text: str) -> list:
-    """剧情向切分：括号描写 / 括号间说话 各自成段（说话不细拆）。
+def split_narrative(text: str, names=(), *, max_len: int | None = None,
+                    min_len: int = 8) -> list:
+    """剧情向切分：动作块与语言块各自成气泡，多人时语言块自动前缀 `（人格名）`。
 
-    内容守恒：把段落拼回去等于原文（仅去空白差异）。无括号时整段返回。
+    与流式 `StreamSplitter` 共用 `core/narrative_blocks.py`，保证流式与批量完全一致。
     """
-    t = (text or "").strip()
-    if not t:
-        return []
-    out: list = []
-    pos = 0
-    for m in _NARR_PAIR_RE.finditer(t):
-        if m.start() > pos:
-            seg = t[pos:m.start()].strip()
-            if seg:
-                out.append(seg)
-        out.append(m.group(0).strip())
-        pos = m.end()
-    tail = t[pos:].strip()
-    if tail:
-        out.append(tail)
-    return out
+    from .narrative_blocks import render_narrative_messages
+    return render_narrative_messages(
+        text or "", names=names, max_len=int(max_len or 0), min_len=min_len
+    )
 
 
 # ---------------------------------------------------------------- 角色名前缀归位
@@ -606,43 +688,29 @@ def normalize_speaker_segments(segs: list, names) -> list:
 
 def split_reply_by_speaker(text: str, name_to_pid: dict[str, str],
                            default_pid: str = "") -> dict[str, str]:
-    """按【角色名】把多人格同台输出拆成 `{persona_id: 台词文本}`。
+    """按块级说话人归属把多人格同台输出拆成 `{persona_id: 台词文本}`。
 
-    * 首个名牌前的旁白（若有）或完全无名牌的整段回复，归入 `default_pid`；
-    * 每个角色多次交替发言会按出现顺序拼回该角色名下；
-    * 只保留非空发言的 `persona_id`。
+    * 入口先剥掉协议标记（`[[at:...]]`/`[[reply:...]]`），防止污染台词记忆；
+    * 仅收集明确归属到某位在场角色的语言块，不猜动作主语、不把未知行首名牌扣给主角；
+    * 无名单时保留原默认归属（单人场景）。
     """
-    src = (text or "").strip()
+    src = strip_marker_tokens(text or "").strip()
     if not src:
         return {}
     clean_map = {str(k).strip(): str(v).strip()
                  for k, v in (name_to_pid or {}).items()
                  if str(k or "").strip() and str(v or "").strip()}
-    rx = speaker_header_re(list(clean_map.keys()))
-    if rx is None:
+    if not clean_map:
         return {default_pid: src} if default_pid else {}
 
+    from .narrative_blocks import parse_narrative_blocks
     buckets: dict[str, list[str]] = {}
-    pos = 0
-    cur_pid = default_pid
-    matched_any = False
-    for m in rx.finditer(src):
-        matched_any = True
-        chunk = src[pos:m.start()].strip()
-        if chunk and cur_pid:
-            buckets.setdefault(cur_pid, []).append(chunk)
-        raw_hdr = m.group(0).strip()
-        # 剥掉外层【】或[]和两侧空白，匹配说话人
-        name = raw_hdr.strip("【】[] \t")
-        cur_pid = clean_map.get(name) or default_pid
-        pos = m.end()
-
-    tail = src[pos:].strip()
-    if tail and cur_pid:
-        buckets.setdefault(cur_pid, []).append(tail)
-
-    if not matched_any and default_pid:
-        return {default_pid: src}
+    for blk in parse_narrative_blocks(src, names=list(clean_map.keys())):
+        if blk.kind != "speech" or not blk.speaker or not blk.text.strip():
+            continue
+        pid = clean_map.get(blk.speaker)
+        if pid:
+            buckets.setdefault(pid, []).append(blk.text.strip())
     return {pid: "\n".join(parts).strip()
             for pid, parts in buckets.items()
             if "\n".join(parts).strip()}
@@ -650,29 +718,23 @@ def split_reply_by_speaker(text: str, name_to_pid: dict[str, str],
 
 def format_speaker_transcript(text: str, names,
                               main_name: str = "") -> str:
-    """把含 `【角色名】` 的同台回复整理成 `角色名：内容` 现场记录（供记忆总结用）。"""
-    src = (text or "").strip()
+    """把同台回复整理成 `角色名：台词` + 保留动作/未署名行的现场记录（供记忆总结用）。"""
+    src = strip_marker_tokens(text or "").strip()
     if not src:
         return ""
-    rx = speaker_header_re(names)
-    if rx is None:
+    clean_names = [str(n).strip() for n in (names or []) if str(n or "").strip()]
+    if not clean_names:
         return f"{main_name}：{src}" if main_name else src
+    from .narrative_blocks import parse_narrative_blocks
     lines: list[str] = []
-    pos = 0
-    cur_name = main_name or "角色"
-    matched_any = False
-    for m in rx.finditer(src):
-        matched_any = True
-        chunk = src[pos:m.start()].strip()
-        if chunk:
-            lines.append(f"{cur_name}：{chunk}")
-        cur_name = m.group(0).strip().strip("【】[] \t") or cur_name
-        pos = m.end()
-    tail = src[pos:].strip()
-    if tail:
-        lines.append(f"{cur_name}：{tail}")
-    if not matched_any:
-        return f"{main_name}：{src}" if main_name else src
+    for blk in parse_narrative_blocks(src, names=clean_names):
+        body = blk.text.strip()
+        if not body:
+            continue
+        if blk.kind == "speech" and blk.speaker:
+            lines.append(f"{blk.speaker}：{body}")
+        else:
+            lines.append(body)
     return "\n".join(lines)
 
 

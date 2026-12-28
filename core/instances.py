@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""实例化：每个平台适配器（Banyan / Sui / …）一份独立配置与数据根。
+"""实例化：每个平台适配器（BotA / BotB / …）一份独立配置与数据根。
 
 设计
 ----
@@ -13,7 +13,7 @@ AstrBot 的插件配置是**全局单文件**（`star_manager` 启动时读一�
         memory/          # memory.db + graph.db
         proactive/       # 主动消息调度状态
 
-实例 id = UMO 的第一段（`Banyan:GroupMessage:123` -> `Banyan`）。
+实例 id = UMO 的第一段（`BotA:GroupMessage:123` -> `BotA`）。
 
 本模块不 import 任何 chatcore 内部逻辑，只依赖 paths 与框架的 AstrBotConfig，
 方便单测。
@@ -37,14 +37,11 @@ MINIMAL_PRESET: dict[str, Any] = {
     "enable_memory": True,
     "enable_quote": True,
     "enable_admin_page": True,
-    "enable_attention": False,
     "enable_segmentation": False,
     "enable_markers": False,
-    # 主动消息是独立功能（参数在「主动消息」页），不在实例预设里
+    # 主动消息与插话/隐性意图/不回复判定均为独立功能（分别在「主动调度中心」与「插话与意图中心」页按群开启），不在实例预设里
     "enable_tts": False,
     "enable_streaming": False,
-    "enable_no_reply_judge": False,
-    "enable_intent": False,
     "enable_graph_retrieval": False,
     "costar_enabled": False,
     "char_mention_enabled": False,
@@ -128,7 +125,7 @@ class InstanceStore:
     def default_id(self) -> str:
         if self._default:
             return self._default
-        # 已有配置的实例优先（迁移后 Banyan 一定在）
+        # 已有配置的实例优先（迁移后 BotA 一定在）
         loaded = self.loaded_ids()
         if loaded:
             self._default = loaded[0]
@@ -172,6 +169,7 @@ class InstanceStore:
         d = self.root / inst
         (d / "memory").mkdir(parents=True, exist_ok=True)
         (d / "proactive").mkdir(parents=True, exist_ok=True)
+        (d / "interject").mkdir(parents=True, exist_ok=True)
         p = d / "config.json"
         if not p.exists():
             data: dict = {}

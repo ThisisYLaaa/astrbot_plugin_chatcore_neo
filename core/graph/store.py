@@ -28,7 +28,8 @@ from typing import Any, Iterable
 
 from ..db import (connection, open_ready, pack_vec, to_f32, transaction,
                   unpack_vec)
-from .model import GraphEdge, GraphEntry, GraphNode, canonicalize, now_iso
+from .model import (GraphEdge, GraphEntry, GraphNode, canonicalize,
+                    is_nsfw_entry, now_iso)
 
 _ASCII_WORD = re.compile(r"[a-z0-9_]+")
 _CJK = re.compile(r"[\u4e00-\u9fff]+")
@@ -419,7 +420,7 @@ class GraphStore:
 
         为什么需要它 —— 按 `source_memory_id` 联动删除的兜底：
         历史数据里，图谱条目与其派生原子的 `source_memory_id` 并不总是对得上
-        （旧实现两路脱节：某会话的 55 条图条目挂 `10600414`，而它的 462 条
+        （旧实现两路脱节：某会话的 55 条图条目挂 `200000002`，而它的 462 条
         原子的 mid 集合里根本没有这个值）。这时 `forget_memory(mid)` 永远
         匹配不到 —— 记忆删了、图条目残留，图谱路照样召回，
         用户会看到"删了记忆 AI 还记得"。
@@ -473,6 +474,7 @@ class GraphStore:
                     session_id: str | None = None,
                     persona_id: str | None = None,
                     strict_persona_id: str | None = None,
+                    exclude_nsfw: bool = False,
                     k1: float = 1.5, b: float = 0.75) -> list[tuple[GraphEntry, float]]:
         """对图谱条目做 BM25 关键词检索。
 
@@ -499,6 +501,8 @@ class GraphStore:
         for key, s in scores.items():
             e = self.entries.get(key)
             if e is None:
+                continue
+            if exclude_nsfw and is_nsfw_entry(e):
                 continue
             if session_id and e.session_id and e.session_id != session_id:
                 continue

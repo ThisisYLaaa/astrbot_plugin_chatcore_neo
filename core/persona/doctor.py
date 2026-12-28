@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -31,12 +32,11 @@ from . import render as R
 # rules_*.md"和"格式规范里的大段示例"上。
 #   框架块 ~6~8 KB（固定）+ 人格自有 ~6 KB（本预算）= 每轮约 12~14 KB。
 #
-# 阈值依据实测：15 份 SKILL.md 正文 4.7~9.7 KB，风格摘要 0.9~1.3 KB，
-# 故人格自有内容实际落在 5.6~11 KB。取 warn=9.5 KB / error=13 KB：
-# 既不冤枉现有最大的 deepseekv4（9.7 KB 正文），又能在有人塞进
-# 一个 5 KB 新章节时报出来。
-PERSONA_BUDGET_BYTES = 13_000
-PERSONA_BUDGET_WARN = 9_500
+# 阈值适配 500K~1M 长上下文模型：鼓励高密度原声语料与场景反应锚点，
+# 同时仍拦住把整页百科流水账直接硬塞进常驻提示词导致失焦。
+# （按中文 UTF-8 3B/字折算：WARN ≈ 6000 汉字，ERROR ≈ 9300 汉字。）
+PERSONA_BUDGET_BYTES = 28_000
+PERSONA_BUDGET_WARN = 18_000
 
 
 @dataclass
@@ -481,3 +481,53 @@ def run(personas_root: Path | None = None) -> DoctorReport:
         "framework_bytes": next(iter(rep.previews.values()))["framework_bytes"] if rep.previews else 0,
     }
     return rep
+
+
+_DOCTOR_LOCK = threading.RLock()
+_DOCTOR_CACHE: dict[str, tuple[tuple, dict]] = {}
+
+
+def _doctor_stamp(root: Path) -> tuple:
+    """Fast mtime fingerprint across personas, worlds, and skills.json."""
+    items: list[tuple] = [is_migrated()]
+    sj = DATA_DIR / "skills.json"
+    try:
+        items.append(("sj", sj.stat().st_mtime_ns))
+    except OSError:
+        items.append(("sj", None))
+    if WORLDS_DIR.is_dir():
+        try:
+            items.append(("wdir", WORLDS_DIR.stat().st_mtime_ns))
+            for wd in sorted(WORLDS_DIR.iterdir()):
+                if wd.is_dir():
+                    mtimes = sorted((p.name, p.stat().st_mtime_ns)
+                                    for p in wd.rglob("*.md"))
+                    items.append(("w", wd.name, wd.stat().st_mtime_ns, tuple(mtimes)))
+        except OSError:
+            pass
+    for d in iter_persona_dirs(root):
+        try:
+            cdir = d / "content"
+            ym = (d / "persona.yaml").stat().st_mtime_ns if (d / "persona.yaml").exists() else None
+            cm = cdir.stat().st_mtime_ns if cdir.is_dir() else None
+            cfiles = tuple(sorted((f.name, f.stat().st_mtime_ns)
+                                  for f in cdir.iterdir() if f.is_file())) if cdir.is_dir() else ()
+            items.append(("p", d.name, d.stat().st_mtime_ns, ym, cm, cfiles))
+        except OSError:
+            items.append(("p", d.name, None))
+    return tuple(items)
+
+
+def run_cached_dict(personas_root: Path | None = None) -> dict:
+    """Thread-safe mtime-cached wrapper around `run().to_dict()` for WebUI reads."""
+    root = personas_root or PERSONAS_DIR
+    key = str(root)
+    stamp = _doctor_stamp(root)
+    with _DOCTOR_LOCK:
+        hit = _DOCTOR_CACHE.get(key)
+        if hit is not None and hit[0] == stamp:
+            return hit[1]
+    res = run(root).to_dict()
+    with _DOCTOR_LOCK:
+        _DOCTOR_CACHE[key] = (stamp, res)
+    return res

@@ -10,7 +10,7 @@
 
 用法
 ----
-    python migrations/rollback_last_turns.py --umo "Banyan:FriendMessage:179778575"
+    python migrations/rollback_last_turns.py --umo "BotA:FriendMessage:100000001"
     python migrations/rollback_last_turns.py --umo "..." --drop 2 --apply
     python migrations/rollback_last_turns.py --emoji          # 看有哪些会话
 
@@ -190,7 +190,7 @@ def rollback_state(umo: str, *, apply: bool) -> dict:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description="把会话历史回滚到最近一条用户消息之前（默认预演）")
-    ap.add_argument("--umo", default="", help="会话 umo，如 Banyan:FriendMessage:179778575")
+    ap.add_argument("--umo", default="", help="会话 umo，如 BotA:FriendMessage:100000001")
     ap.add_argument("--drop", type=int, default=1, help="回滚最近几轮，默认 1")
     ap.add_argument("--apply", action="store_true", help="真的写回")
     ap.add_argument("--skip-state", action="store_true", help="不回滚状态日志")

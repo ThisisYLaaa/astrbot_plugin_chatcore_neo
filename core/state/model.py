@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import random
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -44,13 +45,42 @@ def affection_desc(val: int) -> str:
     return "低"
 
 
-# ---- 关键词表（与旧实现逐词一致）----
+# ---- 关键词表 ----
 
 POS_KW = ["喜欢", "可爱", "厉害", "好棒", "好牛", "牛逼", "夸", "好厉害",
           "好可爱", "贴贴", "抱抱", "想你了", "爱你", "喜欢你", "好喜欢"]
-NEG_KW = ["傻逼", "蠢", "滚", "烦死了", "讨厌", "恶心", "垃圾", "废物",
-          "骂你", "傻", "滚开", "烦人"]
-EXPLICIT_KW = ["嗯", "啊", "身体", "舒服", "想要", "舔", "摸", "插", "湿", "紧", "热"]
+NEG_KW = ["傻逼", "傻子", "蠢货", "真蠢", "滚开", "滚蛋", "给我滚", "快滚",
+          "烦死了", "讨厌", "恶心", "垃圾", "废物", "骂你", "烦人"]
+EXPLICIT_KW = [
+    "舔", "插进", "抽送", "高潮", "潮吹", "射精", "内射", "口交",
+    "乳尖", "奶头", "小穴", "肉棒", "阴蒂", "淫水", "爱液", "脱光",
+    "揉胸", "揉奶", "发情", "调教", "做爱", "性交", "湿滑", "紧致", "腿心",
+]
+
+_POS_NEGATION_RE = re.compile(r"(?:一点都不|毫不|才不|不|没|别)$")
+_NEG_SINGLE_BOUNDARY_RE = re.compile(r"(?<![\u4e00-\u9fff])(?:滚|蠢)(?![\u4e00-\u9fff])")
+
+
+def _has_pos_kw(text: str) -> bool:
+    s = str(text or "")
+    for kw in POS_KW:
+        start = 0
+        while True:
+            idx = s.find(kw, start)
+            if idx < 0:
+                break
+            prefix = s[max(0, idx - 4):idx]
+            if not _POS_NEGATION_RE.search(prefix):
+                return True
+            start = idx + len(kw)
+    return False
+
+
+def _has_neg_kw(text: str) -> bool:
+    s = str(text or "")
+    if any(kw in s for kw in NEG_KW):
+        return True
+    return bool(_NEG_SINGLE_BOUNDARY_RE.search(s))
 
 
 @dataclass
@@ -127,20 +157,22 @@ class MemberState:
         lewd = self.lewdness
         delta = {"emotion": 0, "affection": 0, "lewdness": 0, "depravity": 0}
 
-        if any(kw in user_msg for kw in POS_KW):
+        has_pos = _has_pos_kw(user_msg)
+        has_neg = _has_neg_kw(user_msg)
+        if has_pos:
             self.emotion = min(100, em + 8)
             delta["emotion"] = self.emotion - em
-        if any(kw in user_msg for kw in NEG_KW):
+        if has_neg:
             before = self.emotion
             self.emotion = max(0, before - 10)
             delta["emotion"] += self.emotion - before
 
         if enable_affection:
-            if any(kw in user_msg for kw in POS_KW):
+            if has_pos:
                 before = self.affection
                 self.affection = min(100, before + 3)
                 delta["affection"] += self.affection - before
-            if any(kw in user_msg for kw in NEG_KW):
+            if has_neg:
                 before = self.affection
                 self.affection = max(0, before - 3)
                 delta["affection"] += self.affection - before

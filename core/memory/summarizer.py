@@ -31,6 +31,7 @@ import re
 from typing import Any
 
 from ..judge import resolve_subagent_provider
+from .nsfw import parse_bool_flag
 
 import logging
 
@@ -51,8 +52,8 @@ SYSTEM = (
     "是「经历过的回忆」，不是「登记在案的事件」。\n"
     "称呼铁律（必须严格遵守）：\n"
     "  - 记忆是「我」写给自己的长期回忆，**严禁用第二人称「你」指代对话对象，也严禁用生硬的「对方」**！\n"
-    "  - 提到说话对象时，必须使用记录中他/她对应的身份称谓或名字（例如「管理员」「开拓者」「引航者」「主人」或具体的群友名字）；"
-    "同一句话或紧接的后文指代已明确后，才可自然用「他/她」。\n"
+    "  - 提到说话对象时，必须始终使用记录中对应的中性身份称谓或名字（例如「管理员」「法厄同」「开拓者」「引航者」「主人」或具体的群友名字），"
+    "不要省称或改用「他/她」（这类身份称谓可男可女，避免预设性别且防止后续回忆把人称带偏）。\n"
     "示范（带感情与正确称呼）：\n"
     "  - 好：管理员今天夸我厉害，夸得我心花怒放，嘴上说着不好意思，其实心里可美了\n"
     "  - 差：你今天夸我厉害。我回复了谢谢\n"
@@ -65,7 +66,8 @@ SYSTEM = (
     '  "topics": ["话题标签1", "话题标签2"],\n'
     '  "key_facts": ["带感情视角、可独立成立的事实1", "事实2"],\n'
     '  "kind": "document",\n'
-    '  "importance": 0.5\n'
+    '  "importance": 0.5,\n'
+    '  "nsfw": false\n'
     "}\n\n"
     "要求：\n"
     "- `topics`：2~6 个短标签（如「SD画图」「音游」「周末安排」），不要整句\n"
@@ -77,6 +79,9 @@ SYSTEM = (
     "  ・`dialog` 一次性的闲聊、当时的情绪与打闹，过后意义不大\n"
     "  ・`document` 一段事件的完整记录或总结，以上都不像时的默认值\n"
     "- `importance`：0~1，日常闲聊 0.3~0.5，重要事件/偏好/承诺 0.7~0.9\n"
+    "- `nsfw`：布尔值（true/false）。仅当对话或总结中包含**露骨色情/生理器官描写**，"
+    "或**已经发生/正在进行的明确亲密情色身体动作描写**（如性交、抚摸敏感部位、脱衣、"
+    "身体部位特写等）时才标 true；日常聊天、普通好感、撒娇、轻度暧昧、性暗示或擦边玩笑一律标 false\n"
     "- 只依据给定记录，**不要编造**没出现过的信息\n"
     "- 纯寒暄无实质内容的，`key_facts` 可以为空数组，但 `summary` 要写"
 )
@@ -123,7 +128,8 @@ def parse_consolidation(raw: str) -> dict | None:
             return None
         return {"summary": summary, "topics": topics[:6],
                 "key_facts": facts[:8], "kind": kind,
-                "importance": max(0.0, min(1.0, imp))}
+                "importance": max(0.0, min(1.0, imp)),
+                "nsfw": parse_bool_flag(obj.get("nsfw", False))}
 
     try:
         got = _coerce(json.loads(txt))
@@ -161,7 +167,8 @@ def fallback_consolidation(text: str, participants: list[dict] | None = None
     if not facts and head:
         facts = [head]
     return {"summary": head, "topics": [], "key_facts": facts,
-            "kind": "document", "importance": 0.4, "degraded": True}
+            "kind": "document", "importance": 0.4, "nsfw": False,
+            "degraded": True}
 
 
 class MemorySummarizer:
@@ -236,15 +243,15 @@ class MemorySummarizer:
                 user += (
                     f"对话对象称呼约定：「{role}」是你在当前世界观中对这位核心对话对象（特权用户）的固定称呼"
                     f"（注意：「{role}」是对方的称谓，不是你自己的身份，也不是群管理职位）。\n"
-                    f"记录中标为「{role}：」的发言来自他/她；在 summary 与 key_facts 中提到他/她时"
-                    f"必须直接称呼「{role}」（同一句或上下文指代已明确后可用「他/她」），"
+                    f"记录中标为「{role}：」的发言来自这位对话对象；在 summary 与 key_facts 中提到时"
+                    f"必须始终直接称呼「{role}」，不要替换成「他/她」（「{role}」不限男女且可防记忆带偏人称），"
                     "严禁写成第二人称「你」、生硬的「对方」或 QQ 昵称。\n"
                     f"{nick_note}\n"
                 )
             else:
                 user += (
                     "称呼要求：在 summary 与 key_facts 中提到对话对象时，"
-                    "必须使用记录中他/她的具体称呼或名字（上下文明确后可用「他/她」），"
+                    "必须始终使用记录中对应的具体称呼或名字，不要替换成「他/她」，"
                     "严禁使用第二人称「你」或生硬的「对方」。\n\n"
                 )
             user += (f"【对话记录】\n{text[:cap]}\n\n"

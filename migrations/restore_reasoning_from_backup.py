@@ -28,7 +28,7 @@
     # 指定备份库 / 只看某个会话
     python migrations/restore_reasoning_from_backup.py \\
         --backup "…\\data_v4.db.bak-rollback-20261122-143604" \\
-        --umo "Banyan:GroupMessage:313704054" --verbose
+        --umo "BotA:GroupMessage:200000001" --verbose
 
     # 真的写库（会先自动备份当前库）
     python migrations/restore_reasoning_from_backup.py --apply

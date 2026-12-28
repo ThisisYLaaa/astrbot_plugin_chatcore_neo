@@ -25,7 +25,8 @@ Copy-Item "$src\_pfm_framework" $dst -Recurse -Force      # 框架块（必须�
 
 | 路径 | 内容 |
 |---|---|
-| `_pfm_framework/core.md` | 角色纪律：身份识别、防暴露、特权用户 |
+| `_pfm_framework/core.md` | 群聊角色纪律：身份识别、防暴露、特权用户 |
+| `_pfm_framework/core_private.md` | 私聊角色纪律：相处底线、工具与核实 |
 | `_pfm_framework/style.md`、`style_common.md`、`style_narrative.md` | 说话风格（聊天 / 剧情 / 共用） |
 | `_pfm_framework/understand.md` | 输入理解与判定 |
 | `_pfm_framework/format/plain.md` | 日常纯信息格式（不换行、不用括号） |

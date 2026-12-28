@@ -21,9 +21,12 @@ from __future__ import annotations
 
 from typing import Any, Iterable
 
+from .inject import affection_feel, depravity_feel, lewdness_feel
+from .output import speaker_header_re
 from .paths import STATE_DIR
 from .persona import render as R
 from .sessionmap import JsonMap
+from .state.model import emotion_label
 
 H_COSTARS = "# 多人格同台"
 
@@ -86,34 +89,99 @@ class CoStarStore:
         return self.set(umo, [])
 
 
-# ---------------------------------------------------------------- 渲染
+# ---------------------------------------------------------------- 渲染与拆包
+
+def strip_leading_speaker(text: str, names: Iterable[str] | None) -> tuple[str, str]:
+    """剥离段首已知角色名牌（`【角色名】` / `[角色名]`），返回 `(角色名, 剩余正文)`。"""
+    raw = str(text or "")
+    rx = speaker_header_re(names)
+    if rx is None or not raw:
+        return "", raw
+    lead_len = len(raw) - len(raw.lstrip())
+    m = rx.match(raw, lead_len)
+    if m is None:
+        return "", raw
+    name = m.group(0).strip().strip("【】[] \t")
+    rest = raw[m.end():].lstrip()
+    return name, rest
+
+
+def _costar_state_block(doc: Any, st: Any, *, tier: str,
+                        nsfw_enabled: bool, aff_cue: str = "") -> str:
+    """渲染副人格自身的体感状态区块（去裸数值，与主角同口径）。"""
+    if st is None:
+        return ""
+    try:
+        aff = int(getattr(st, "affection", 65))
+        emo = int(getattr(st, "emotion", 100))
+        lewd = int(getattr(st, "lewdness", 20))
+        dep = int(getattr(st, "depravity", 0))
+    except (TypeError, ValueError):
+        return ""
+    aff_txt = affection_feel(aff, tier or "intimate")
+    if aff_cue:
+        aff_txt = f"{aff_txt}（{aff_cue}）"
+    lines = [
+        f"- 心情：{emotion_label(emo)}",
+        f"- 对眼前这个人的感觉：{aff_txt}",
+    ]
+    if nsfw_enabled:
+        body = lewdness_feel(lewd)
+        dep_txt = depravity_feel(dep)
+        if dep_txt:
+            body = f"{body}，{dep_txt}"
+        lines.append(f"- 身体感受：{body}")
+    return f"### 当前感受（仅 {doc.display_name} 自身状态）\n" + "\n".join(lines)
+
 
 def build_block(main_doc: Any, costar_docs: Iterable[Any] | None, *,
                 msg_mode: int = 1, is_private: bool = True,
+                tier: str = "",
+                nsfw_enabled: bool = False,
+                costar_states: dict[str, Any] | None = None,
                 costar_memories: dict[str, list[str]] | None = None,
-                costar_impressions: dict[str, str] | None = None) -> str:
+                costar_impressions: dict[str, str] | None = None,
+                include_lore_brief: bool = True) -> str:
     """渲染同台动态段正文；无副人格时返回空串（=不注入）。
 
     走 `build_l1(include_framework=False)` + `build_l2()`：只带副人格自身的
     正文/外貌与说话习惯，框架规则不再重复（主装配已注入一份）。
+    按需附带副人格自己的关系档位规则（`tier.*.md`）、精简状态与背景摘要。
     每个副人格封装进独立 `<role>` 沙箱区块，附带其专属记忆与用户印象，
     防止单脑扮演时记忆与印象跨角色串台。
     """
     docs = [d for d in (costar_docs or []) if d is not None]
     if not docs or main_doc is None:
         return ""
+    main_name = str(getattr(main_doc, "display_name", "") or main_doc.id)
     names = [str(getattr(d, "display_name", "") or d.id) for d in docs]
+    all_tags = "、".join(f"【{n}】" for n in [main_name, *names])
     ex = names[0]
+    if msg_mode == 1:
+        fmt_rule = (
+            f"多人同台发言格式：动作块写（描写），语言块直接写台词，自然换行、自由排列。"
+            f"只在**开始说话或换人开口时**写一次【角色名】（合法名牌：{all_tags}；"
+            f"例如【{ex}】台词），同一人连说多句无需重复写名牌；"
+            "动作里提到别人不会改变说话人；"
+            "即使是第一个开口的人或刚写过她的（动作）括号，开始说话、换人或换回来开口前都必须写一次【角色名】（别靠动作里的名字省略）；"
+            "**本轮只做动作没开口的角色只写（描写），不要加【角色名】**。"
+        )
+    else:
+        fmt_rule = (
+            f"多人同台发言格式：**每条发言都以【角色名】开头**（合法名牌：{all_tags}；"
+            f"例如【{ex}】（神态/动作）台词），不同角色可自然接话互动、按剧情需要出场，不必机械每轮挨个轮流点名。"
+        )
     head = "\n".join([
-        f"本次对话你**同时扮演**主角「{main_doc.display_name}」"
+        f"本次对话你**同时扮演**主角「{main_name}」"
         f"和额外角色：{'、'.join(names)}。",
-        "以下每个角色的设定各自生效；请区分各自的身份、口吻与称呼体系，"
+        "以下每个角色的设定各自生效；请严格区分各自的身份、口吻、性格与称呼体系，"
         "不要在同一个角色的话里混入另一个角色。",
-        "**记忆与印象严格隔离**：每个角色只能使用自己 `<role>` 区块内的记忆与印象，"
+        "**记忆与印象严格隔离**：每个角色只能使用自己 `<role>` 区块内的状态、记忆与印象，"
         "严禁把主角或其他角色的私密记忆、图谱事实或态度借用到别的角色身上。",
-        "多人同台发言格式：**每条消息都以【角色名】开头**标明这句话是谁说的"
-        f"（例如【{ex}】），不同角色各说各的、各自独立成条。",
+        fmt_rule,
+        "思考时按各自口吻顺着当下反应简短接力起念，不要在思考里列数值、字数或格式核对清单。",
     ])
+    state_map = costar_states or {}
     mem_map = costar_memories or {}
     imp_map = costar_impressions or {}
     parts = [head]
@@ -122,6 +190,27 @@ def build_block(main_doc: Any, costar_docs: Iterable[Any] | None, *,
                           is_private=is_private, msg_mode=msg_mode)
         l2 = R.build_l2(d)
         inner = [x for x in (body, l2) if x and x.strip()]
+        cst = state_map.get(d.id)
+        aff_cue = ""
+        if tier:
+            tier_body = R.load_tier_body(d, tier)
+            if tier_body:
+                if cst is not None:
+                    aff_cue = R.extract_tier_affection_cue(
+                        tier_body, int(getattr(cst, "affection", 65)), tier)
+                    tier_body = R.prune_tier_affection_section(tier_body)
+                if tier_body and tier_body.strip():
+                    inner.append(tier_body.strip())
+        if cst is not None:
+            st_blk = _costar_state_block(
+                d, cst, tier=tier, nsfw_enabled=nsfw_enabled, aff_cue=aff_cue)
+            if st_blk:
+                inner.append(st_blk)
+        if include_lore_brief:
+            lore = getattr(d, "lore", None)
+            brief = lore.brief() if lore is not None and hasattr(lore, "brief") else ""
+            if brief and brief.strip():
+                inner.append(f"### 角色背景摘要（{d.display_name}）\n{brief.strip()}")
         imp = str(imp_map.get(d.id, "") or "").strip()
         if imp:
             inner.append(f"### 你对这个用户的印象（仅 {d.display_name} 可见）\n{imp}")

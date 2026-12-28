@@ -1,5 +1,50 @@
 # 更新日志
 
+## v2.5.0 — 2026-12-29
+
+> 本版本汇总了 12 月 4 日至 12 月 29 日的全部架构演进与稳定性修复：覆盖 **KV 前缀缓存稳定化 + 动态预算分配**、**薄索引 + 按需拉取工具体系（`agent_pull`）**、**群聊插话/意图/不回复判定中心（`interject`）**、**同群多 Bot 互怼剧场（`banter`）**、**命令拆组重构（`/role` `/cast` `/mem` `/ccn`）**、**私聊/群聊提示词双轨与动态 `nsfw_state`**、**流式/工具泄漏/空回复重试防线** 以及 **WebUI 管理页整合升级**；仓库仍只发布插件本体与配套 SFW 技能模板（`skills_template/`），不包含测试工具（`tests/`）、人格库与 NSFW 切片。
+
+### 新增
+
+- **KV 前缀缓存稳定化与动态预算分配**（新增 `core/budget.py`；改造 `core/assembler.py`、`core/inject.py`）：
+  - 静态规则与查表保持在稳定的前缀区，动态状态、时间、近期对话与召回按预算分层装配，显著提升大上下文场景下的 Prompt Prefix Cache 命中率。
+- **混合薄索引 + 按需拉取工具体系**（新增 `core/agent_pull.py`、`core/graph/explore.py`、`core/protagonist.py`；`main.py`）：
+  - 新增 5 项按需拉取工具：`cross_session_recent`（跨会话近况）、`character_lookup`（角色名片查询，禁止自查）、`memory_graph_explore`（记忆知识图谱探索）、`recent_history_search`（近期对话检索）与 `nsfw_state`（动态会话 NSFW 开关）；
+  - 新增 `core/protagonist.py` 统一管理各世界观主角/特权身份档案，并注册明日方舟（`ak`）世界观与对应 UI 标签。
+- **群聊插话、隐性意图与不回复判定中心**（新增 `core/interject.py`、`core/webadmin_interject.py`；`core/judge.py`、`core/attention.py`、`main.py`）：
+  - 将注意力接话、隐性意图与不回复判定整合为统一中心，支持按群独立策略、引用回复触发修正、冷启动保护、多 Bot 冲突防线与更干净的判定上下文。
+- **同群多 Bot 互怼剧场（Peer Banter）与离线适配器感知**（新增 `core/banter.py`、`core/qq_profile.py`；`core/proactive.py`、`main.py`）：
+  - 共享群内多实例支持受控的 Bot 间自然接茬剧场，并同步群冷却时间戳；
+  - 主动消息与互怼调度通过 WebSocket / `get_status` 跳过离线适配器，避免对掉线账号空发任务；
+  - 群主动消息彻底隔离模板发送者与 Tier 1 视角，并明示「对方尚未发消息、可能仍在休息」的上下文语义。
+- **动态会话 NSFW 状态与 NSFW 记忆隔离**（新增 `core/nsfw_state.py`、`core/memory/nsfw.py`；`core/memory/service.py`、`core/memory/store.py`）：
+  - 通过关键词、工具或 `/nsfw` 指令触发临时动态 NSFW 注入，闲置超过 5 轮自动关闭；
+  - 严格隔离 NSFW 记忆、按 `source_umo` 拆分待固化缓冲并净化 SFW 印象，防止成人向细节串入普通群聊。
+- **流式块级气泡、空回复重试与工具泄漏恢复**（新增 `core/narrative_blocks.py`、`core/filter_retry.py`、`core/tool_leak_guard.py`、`core/tool_replay.py`、`core/compat.py`）：
+  - 剧情向支持轻量 `【人格名】` 说话人标签与本地按块分段气泡发送，单句台词自动剥离孤立中文句尾句号；
+  - `filter_retry` 支持在上游返回空回复 / 仅思考回复或 `content_filter` 截断时自动抢救/单次重试，并修复流式复用 chunk 导致的缓冲污染；
+  - `tool_leak_guard` 自动拦截并恢复正文内泄漏的内联工具调用片段，普通聊天轮次剥离 `send_message_to_user` 以防绕过标记与分段管线。
+- **全局辅助模型集中配置与 Embedding 缓存隔离**（新增 `core/global_models.py`；`core/memory/embedder.py`、`core/webadmin.py`、`pages/admin/index.html`）：
+  - 统一管理总结、判定、意图、印象、大纲与分段等辅助模型配置，隔离不同实例的向量嵌入缓存。
+
+### 变更
+
+- **命令体系拆分重构**（新增 `core/commands.py`；`main.py`）：
+  - 原 `/persona` / `/chatcore` 拆分为职责更清晰的 `/role`（人格切换/校验/重载）、`/cast`（多人格同台）、`/mem`（记忆查询与维护）、`/ccn`（运行状态/诊断/清理），配合 `/nsfw`、`/yandere`、`/tier1`、`/character` 并引入 Tier 1 权限门控。
+- **私聊 / 群聊提示词双轨拆分与护栏精简**（移除 `core/age_guard.py`；更新 `core/assembler.py`、`core/persona/render.py`、`core/inject.py`、`skills_template/_pfm_framework/`）：
+  - 拆分私聊与群聊行为规范，新增 SFW 切片 `skills_template/_pfm_framework/core_private.md`（共 16 份）并同步更新 12 份 SFW 切片；
+  - 归档移除早期特定模型专用的 `core/age_guard.py` 与冗长负向示例清单，改为正向引导、跨轮反重复与语义自然换行。
+- **WebUI 管理页整合升级**（`core/webadmin.py`、`core/webadmin_interject.py`、`pages/admin/index.html`）：
+  - 整合为 5 大精简工作区（工作台 / 会话中心 / 人格与角色 / 记忆与图谱 / 配置与维护），支持按实例切换人格与解耦记忆组、常用配置精简视图、全局辅助模型面板、知识图谱自适应视口缩放与手动缩放保留、失败写入保留重试。
+- **多人格同台体验打磨**（`core/costars.py`、`core/assembler.py`、`core/output.py`）：
+  - 副人格状态数值转感官文本、修复同台状态隔离与 TTS 分声线、补全 `costar_memory_top_k` 配置声明。
+
+### 修复
+
+- **管线边界与热重载稳定性加固**（`core/interject.py`、`core/session_params.py`、`core/filter_retry.py`、`core/stream.py`、`core/proactive.py`、`main.py`）：
+  - 修复 `MergeGate` 群聊跨发送者混批、工具调用后重放已发送文本、`NarrativeBlock` 热重载鸭子类型断言、非显式清空覆盖原会话参数、`is_benign_call_prefix` 空白前缀误放行、以及 `ComponentType.Plain` 枚举兼容问题；
+  - 修复多处中文引用/艾特别名容错与跨会话召回触发守卫，并完成全仓隐私脱敏清理（真实 QQ/群号、本机绝对路径与个人实例名占位化）。
+
 ## v2.4.1 — 2026-12-03
 
 > 本次更新聚焦**提示词精细化装配与按需瘦身**、**重度病娇执念表现调优**、**记忆固化重试与管理页一键补量化**，以及配套 SFW 技能模板同步；仓库仍只发布插件本体与配套 SFW 技能模板（`skills_template/`），不包含测试工具（`tests/`）、广告技能与 NSFW 技能。

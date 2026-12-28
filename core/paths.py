@@ -25,6 +25,7 @@ DATA_DIR: Path = PLUGINS_DIR.parent
 ROOT: Path = DATA_DIR / "plugin_data" / "chatcore_neo"
 
 PERSONAS_DIR: Path = ROOT / "personas"      # 人格池（**不在 skills/ 下，因而不进 AstrBot 技能索引**）
+AVATARS_DIR: Path = ROOT / "avatars"        # 人格头像库（平铺：<persona_id>.<ext>）
 
 # ---- 人格池按「游戏/世界观」分层：personas/<World>/<persona>/ ----
 # 目录名用**英文全名**（空格改下划线）方便人读；`world` 代码仍是内部外键
@@ -35,6 +36,7 @@ WORLD_DIR_NAMES: dict[str, str] = {
     "zzz": "Zenless_Zone_Zero",
     "gi": "Genshin_Impact",
     "arke": "Arknights_Endfield",
+    "ak": "Arknights",
     "nte": "Neverness_to_Everness",
     "strinova": "Strinova",
     "diy": "DIY",              # world 为空的自制人格（半言 / 模型拟人）
@@ -60,6 +62,9 @@ def world_for_dir(dir_name: str) -> str:
 STATE_DIR: Path = ROOT / "state"            # 状态数据（umo 键，跨实例共享）
 MEMORY_DIR: Path = ROOT / "memory"          # 旧版单库（迁移后仅作备份，不再写入）
 PROACTIVE_DIR: Path = ROOT / "proactive"    # 旧版单目录（同上）
+INTERJECT_DIR: Path = ROOT / "interject"    # 插话与意图默认参数目录（全局功能级）
+BANTER_DIR: Path = ROOT / "banter"          # 同群 Bot 间日常串门/小剧场配置目录
+BANTER_SETTINGS: Path = BANTER_DIR / "settings.json"
 
 # 风格库（写作口径 / 用词表 / 样例）：人维护的数据文件，代码只读写、不生成
 STYLE_BANK: Path = ROOT / "style_bank.json"
@@ -84,6 +89,10 @@ def inst_memory_db(inst: str) -> Path:
 
 def inst_proactive_dir(inst: str) -> Path:
     return inst_root(inst) / "proactive"
+
+
+def inst_interject_dir(inst: str) -> Path:
+    return inst_root(inst) / "interject"
 
 
 def inst_config_json(inst: str) -> Path:
@@ -125,8 +134,9 @@ LEGACY_NAME_CACHE: Path = (LEGACY_DATA_DIR / "plugin_data" / "lili_state"
 
 def ensure_dirs() -> None:
     """建立数据根骨架（幂等）。"""
-    for d in (ROOT, PERSONAS_DIR, STATE_DIR, MEMORY_DIR, PROACTIVE_DIR,
-              INSTANCES_DIR, ROOT / "storage", ROOT / "logs"):
+    for d in (ROOT, PERSONAS_DIR, AVATARS_DIR, STATE_DIR, MEMORY_DIR,
+              PROACTIVE_DIR, INTERJECT_DIR, BANTER_DIR, INSTANCES_DIR,
+              ROOT / "storage", ROOT / "logs"):
         d.mkdir(parents=True, exist_ok=True)
 
 

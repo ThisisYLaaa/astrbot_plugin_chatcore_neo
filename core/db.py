@@ -77,6 +77,7 @@ def _open(db_path: Path) -> sqlite3.Connection:
     con = sqlite3.connect(str(db_path), timeout=5.0)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA busy_timeout=5000")
+    con.execute("PRAGMA temp_store=MEMORY")
     return con
 
 

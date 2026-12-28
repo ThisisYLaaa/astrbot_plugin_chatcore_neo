@@ -16,7 +16,7 @@ payload 的最后一跳」（`core.history_hygiene.install_send_side_strip`）�
     python migrations/show_thinking.py
 
     # 指定会话 / 段数 / 全文
-    python migrations/show_thinking.py --umo "Banyan:FriendMessage:179778575" --last 10 --full
+    python migrations/show_thinking.py --umo "BotA:FriendMessage:100000001" --last 10 --full
 
     # 看备份库（比如清理前的旧历史）
     python migrations/show_thinking.py --db "…\\data_v4.db.bak-reasoning-20261120-014443" --last 3

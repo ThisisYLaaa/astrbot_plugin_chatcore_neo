@@ -35,11 +35,14 @@
 """
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass, field
+from typing import Any
 
 from .output import LEADING_CONTINUATION_PUNCT, legacy_marks_to_newlines
 from .output import speaker_header_re
 from .session_params import MODE_NARRATIVE
+from .narrative_blocks import BlockStreamParser, parse_narrative_blocks
 
 import re
 
@@ -188,10 +191,73 @@ class StreamSplitter:
     carry: str = ""
     stats: dict = field(default_factory=lambda: {"feeds": 0, "cuts": 0,
                                                  "chars": 0, "held": 0})
+    _narr: Any = field(default=None, init=False, repr=False)
+
+    def _get_narr(self):
+        if self._narr is None:
+            self._narr = BlockStreamParser(
+                names=self.names,
+                max_len=self.max_len,
+                min_len=self.min_len,
+                hold_limit=self._hold_limit(),
+            )
+        return self._narr
+
+    def reset_speaker(self) -> None:
+        """工具边界/新回合时清空说话人状态。"""
+        if self._narr is not None:
+            self._narr.reset_speaker()
+
+    def clear_pending(self) -> None:
+        """清空所有未吐出的缓冲文本（如拦截工具前出戏报幕）。"""
+        self.buf = ""
+        self.carry = ""
+        if self._narr is not None:
+            self._narr.clear_pending()
+
+    def _is_multi_cast(self) -> bool:
+        return len({str(n).strip() for n in (self.names or ()) if str(n or "").strip()}) > 1
+
+    def feed_blocks(self, text: str) -> list:
+        """剧情向块级流式入口：返回 NarrativeBlock 列表。"""
+        t = text or ""
+        if not t:
+            return []
+        self.stats["feeds"] += 1
+        self.stats["chars"] += len(t)
+        if not self.enabled:
+            self.buf += t
+            return []
+        blocks = self._get_narr().feed(t)
+        self.stats["cuts"] += len(blocks)
+        return blocks
+
+    def flush_blocks(self) -> list:
+        """剧情向块级流式收尾：返回剩余 NarrativeBlock 列表。"""
+        if not self.enabled:
+            rest = self.buf.strip()
+            self.buf = ""
+            if not rest:
+                return []
+            blks = parse_narrative_blocks(rest, names=self.names, max_len=0, min_len=self.min_len)
+            self.stats["cuts"] += len(blks)
+            return blks
+        blocks = self._get_narr().flush()
+        self.stats["cuts"] += len(blocks)
+        return blocks
 
     # ------------------------------------------------------------ 对外接口
     def feed(self, text: str) -> list:
         """喂一段增量，返回此刻已经成形的段（0 个或多个）。"""
+        if self.mode == MODE_NARRATIVE:
+            multi = self._is_multi_cast()
+            if not self.enabled:
+                self.buf += text or ""
+                if text:
+                    self.stats["feeds"] += 1
+                    self.stats["chars"] += len(text)
+                return []
+            return [b.render(multi=multi) for b in self.feed_blocks(text) if b.render(multi=multi).strip()]
         t = text or ""
         if not t:
             return []
@@ -226,6 +292,13 @@ class StreamSplitter:
         收尾若只剩名牌（模型漏写了内容 / 流刚好断在名字后面），**保留**这条
         —— 绝不吞字（与 `output.normalize_speaker_segments` 同口径）。
         """
+        if self.mode == MODE_NARRATIVE:
+            multi = self._is_multi_cast()
+            if not self.enabled:
+                rest = self.buf.strip()
+                self.buf = ""
+                return [rest] if rest else []
+            return [b.render(multi=multi) for b in self.flush_blocks() if b.render(multi=multi).strip()]
         if self.carry:
             # 流结束时还扣着的半个 `§n`：就地转成边界，绝不漏给用户
             self.buf += legacy_marks_to_newlines(self.carry)
@@ -244,6 +317,8 @@ class StreamSplitter:
 
     def leftover(self) -> str:
         """还攒在缓冲区里的原文（调试/日志用）。"""
+        if self.mode == MODE_NARRATIVE and self._narr is not None:
+            return self._narr.speech_buf + self._narr.buf + self._narr.carry
         return self.buf + self.carry
 
     # ------------------------------------------------------------ 内部
@@ -369,3 +444,82 @@ def split_stream_text(text: str, *, max_len: int = 120, min_len: int = 8,
     sp = StreamSplitter(max_len=max_len, min_len=min_len, mode=mode,
                         names=tuple(names or ()), enabled=enabled)
     return sp.feed(text) + sp.flush()
+
+
+VISIBLE_WAIT_TOOLS = frozenset({
+    "gpt_draw",
+    "gpt_edit",
+    "sd_txt2img",
+    "sd_img2img",
+    "sd_draw",
+    "civ_generate_image",
+    "txt2img",
+    "img2img",
+})
+
+_INNER_THOUGHT_PREAMBLE_RE = re.compile(r"^[（(]\s*(?:心想|内心|想\s*[：:])")
+_NARRATIVE_BRACKET_RE = re.compile(r"[（(](?!\s*(?:心想|内心|想\s*[：:]))[^）)]{6,}[）)]")
+_OOC_PREAMBLE_RE = re.compile(
+    r"(?:底模|hires|txt2img|img2img|lora|checkpoint|anima|illustrious|realskin|"
+    r"artflow|nyalia|nyanya|reality|触发词|文件名|云端|收藏夹|收藏里|构图|"
+    r"第三人称|视角偏|画面里不要|只画.{0,16}不画|重画|再画一张|补一张|"
+    r"按.{1,18}(?:样子|角度|姿势|含着|含深|跪着|站着|侧面|正面|第一人称|低头|看见的画|画)|"
+    r"(?:上一张|这张|那张|第一张).{0,16}(?:画|停在|偏|糊|不对|没贴上|还在|不该在)|"
+    r"(?:换|切到|切不过去|切回).{0,14}(?:再画|重画|画|底模)|"
+    r"先对(?:一下|上)|先去翻|先翻|先查|先看一眼|我先对一下)",
+    re.IGNORECASE,
+)
+
+
+def is_ooc_tool_preamble(text: str) -> bool:
+    """判定一段短前导文本是否属于出戏的工具报幕/内心独白/重画说明。"""
+    t = (text or "").strip()
+    if not t:
+        return False
+    if _INNER_THOUGHT_PREAMBLE_RE.search(t):
+        return True
+    if t.startswith("[[reply:") or _NARRATIVE_BRACKET_RE.search(t):
+        return False
+    return bool(_OOC_PREAMBLE_RE.search(t))
+
+
+def should_suppress_tool_preamble(
+    text: str,
+    tool_names: Iterable[str] | None = None,
+    *,
+    max_chars: int = 80,
+) -> bool:
+    """结合工具类型与出戏特征判断是否拦截工具前短旁白。
+
+    * 幕后准备类工具（切底模、调 hires、查 LoRA/记忆/世界观等）所有不超过
+      `max_chars` 的短前导一律拦截；
+    * 可见等待类画图工具（`VISIBLE_WAIT_TOOLS`）仅拦截命中出戏报幕特征的文本，
+      入戏角色回复与入戏短垫话予以放行；
+    * 超过 `max_chars` 的长正文不拦截。
+    """
+    t = (text or "").strip()
+    if not t or len(t) > max_chars:
+        return False
+    names = [str(n or "").strip().lower() for n in (tool_names or ()) if str(n or "").strip()]
+    if names and not any(n in VISIBLE_WAIT_TOOLS for n in names):
+        return True
+    return is_ooc_tool_preamble(t)
+
+
+def sent_text_should_replace(framework_text: str, sent_text: str) -> bool:
+    """流式实际发出的全文是否应替换框架交回的 completion_text。
+
+    provider 在流末尾被判 content_filter 时，框架只把最终那家（fallback）
+    的正文交回来，用户先看到的那段不在里面。此时以实发全文为准，避免状态
+    日志/历史缺段。
+
+    Args:
+        framework_text: 框架最终交回的 completion_text。
+        sent_text: 流式层实际发出的清洗后正文。
+
+    Returns:
+        实发全文更长时返回 True。
+    """
+    if not sent_text:
+        return False
+    return len(sent_text) > len(framework_text or "")

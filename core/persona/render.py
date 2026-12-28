@@ -13,10 +13,16 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from pathlib import Path
 
 from ..paths import FRAMEWORK_DIR
 from .model import PersonaDoc
+
+try:
+    import yaml
+except ImportError:  # pragma: no cover
+    yaml = None
 
 # 发言风格装配表（相对于 FRAMEWORK_DIR）。
 # 键 = (是否私聊, 生效发言模式)；值 = 需拼接的 slice（相对路径，缺文件自动跳过）。
@@ -32,10 +38,10 @@ from .model import PersonaDoc
 #   (群, 1 剧情向) = 多人在场 + 当面相处风格 + 通用底线 + 允许括号
 #   (群, 2 纯信息) = QQ群(日常)   + 聊天风格 + 通用底线 + 不换行/禁括号
 _STYLE_TABLE: dict[tuple[bool, int], tuple[str, ...]] = {
-    (True, 1): ("core.md", "style_narrative.md", "style_common.md",
+    (True, 1): ("core_private.md", "style_narrative.md", "style_common.md",
                 "understand.md", "scene/private.md",
                 "format/common.md", "format/narrative.md", "state/common.md"),
-    (True, 2): ("core.md", "style.md", "style_common.md",
+    (True, 2): ("core_private.md", "style.md", "style_common.md",
                 "understand.md", "scene/private_phone.md",
                 "format/common.md", "format/plain.md", "state/common.md"),
     (False, 1): ("core.md", "style_narrative.md", "style_common.md",
@@ -49,18 +55,14 @@ _STYLE_TABLE: dict[tuple[bool, int], tuple[str, ...]] = {
 
 # NSFW 规则表：(是否私聊, 生效发言模式) -> slice 列表。会话级 rules=["nsfw"] 时追加。
 # 群聊走「群内策略 + 无括号描写」（与旧实现 func_sex_in_group + rules_nsfw_nobracket 一致）。
-# 2026-11-23 拆分：这里注入的是**核心版**（约 450 字），只放
-# 「进入判定 + 硬守卫 + 格式硬约束」—— 拒答一旦发生不可恢复，这几条必须
-# 每轮都在上下文里。完整规则（强度档位 L1–L5、四维写法、隐语映射、边界话术、
-# 生图范围、完整禁令清单）留在 policy_*.md 里按需读。
-# 可行性依据：框架的 `_read_allowed_roots()`（tools/computer_tools/fs.py:139）
-# 把 `data/skills/` 整个放进了**所有角色**的可读白名单，所以 member 的
-# workspace 限制也读得到，模型用 `astrbot_file_read_tool` 就能取。
+# 2026-12-16：因私聊模型不挂文件读取工具，`core_*` 精简版缺失「一轮的写法（反怠工/反代指）」
+# 与完整写法细则，开启会话级 NSFW 且处于详规态（`nsfw_detail=True`）时直接注入完整 `policy_*`
+# 进可缓存系统提示词末尾（关闭 NSFW 时零注入，不污染普通会话）。
 _NSFW_TABLE: dict[tuple[bool, int], tuple[str, ...]] = {
-    (True, 1): ("nsfw/core_private.md",),
-    (True, 2): ("nsfw/core_nobracket.md",),
-    (False, 1): ("nsfw/policy_group.md", "nsfw/core_nobracket.md"),
-    (False, 2): ("nsfw/policy_group.md", "nsfw/core_nobracket.md"),
+    (True, 1): ("nsfw/policy_private.md",),
+    (True, 2): ("nsfw/policy_nobracket.md",),
+    (False, 1): ("nsfw/policy_group.md", "nsfw/policy_nobracket.md"),
+    (False, 2): ("nsfw/policy_group.md", "nsfw/policy_nobracket.md"),
 }
 
 # 核心版对应的「完整规则」文件，拼在 body 末尾当指针用。
@@ -112,29 +114,109 @@ def prune_intimate_for_yandere(text: str) -> str:
     return joined
 
 
+@dataclass(frozen=True)
+class YandereProfile:
+    """单个人格专属的病娇/重女定制提示词包（解析自 `content/tier.yandere.md`）。"""
+    label: str = "病娇/重女"
+    core_attitude: str = ""
+    disobey_rule: str = ""
+    group_length_rule: str = ""
+    group_scene_rule: str = ""
+    thinking_guide: str = ""
+    turn_cue: str = ""
+    group_identity: str = ""
+    characters_prefix: str = ""
+    live_prefix: str = ""
+    body: str = ""
+
+
+def parse_yandere_profile(raw: str) -> YandereProfile | None:
+    """把 `content/tier.yandere.md` 解析为 (frontmatter 定制槽位, 1c 正文)。"""
+    src = (raw or "").lstrip("\ufeff")
+    meta: dict[str, str] = {}
+    body = src
+    if src.startswith("---"):
+        parts = src.split("---", 2)
+        if len(parts) >= 3:
+            fm_raw, body = parts[1], parts[2]
+            parsed = None
+            if yaml is not None:
+                try:
+                    parsed = yaml.safe_load(fm_raw)
+                except Exception:
+                    parsed = None
+            if isinstance(parsed, dict):
+                meta = {str(k).strip(): ("" if v is None else str(v).strip())
+                        for k, v in parsed.items()}
+            else:
+                for line in fm_raw.splitlines():
+                    if ":" in line:
+                        k, _, v = line.partition(":")
+                        meta[k.strip()] = v.strip().strip("'\"")
+    body = body.strip()
+    if not body:
+        return None
+    return YandereProfile(
+        label=meta.get("label") or "病娇/重女",
+        core_attitude=meta.get("core_attitude", ""),
+        disobey_rule=meta.get("disobey_rule", ""),
+        group_length_rule=meta.get("group_length_rule", ""),
+        group_scene_rule=meta.get("group_scene_rule", ""),
+        thinking_guide=meta.get("thinking_guide", ""),
+        turn_cue=meta.get("turn_cue", ""),
+        group_identity=meta.get("group_identity", ""),
+        characters_prefix=meta.get("characters_prefix", ""),
+        live_prefix=meta.get("live_prefix", ""),
+        body=body,
+    )
+
+
+def load_yandere_profile(doc: PersonaDoc | None) -> YandereProfile | None:
+    """读取当前人格的专属 `tier.yandere.md`；未配置或为空则返回 None（绝不退回通用模板）。"""
+    if doc is None:
+        return None
+    yp = doc.tier_path("yandere")
+    if yp is None or not yp.exists():
+        return None
+    raw = read_text_cached(yp)
+    if not raw:
+        return None
+    return parse_yandere_profile(raw)
+
+
+def persona_supports_yandere(doc: PersonaDoc | None) -> bool:
+    """该人格是否开放病娇/重女开关（要求 `tier.yandere.md` 存在且解析出有效正文）。"""
+    return load_yandere_profile(doc) is not None
+
+
+def persona_yandere_label(doc: PersonaDoc | None) -> str:
+    """该人格的专属模式名称；未定制返回空串。"""
+    prof = load_yandere_profile(doc)
+    return prof.label if prof is not None else ""
+
+
 def load_yandere_body() -> str:
-    """读取共享病娇折射滤镜切片（每轮现读，改字即生效）。"""
-    return read_text_cached(FRAMEWORK_DIR / "yandere.md")
+    """已废止全局共用病娇滤镜；保留函数签名返回空串以兼容旧引用。"""
+    return ""
 
 
 def load_yandere_tier_body(doc: PersonaDoc, tier: str = "intimate") -> tuple[str, bool]:
-    """病娇模式下的 1c 关系段：返回 (1c正文, 是否使用了人设定制 tier.yandere.md)。"""
-    yp = doc.tier_path("yandere")
-    if yp is not None and yp.exists():
-        custom = read_text_cached(yp)
-        if custom:
-            return custom, True
-    base = prune_intimate_for_yandere(load_tier_body(doc, tier))
-    return base, False
+    """专属病娇/重女模式下的 1c 正文：仅加载人格定制 `tier.yandere.md`，不做通用兜底。"""
+    prof = load_yandere_profile(doc)
+    if prof is None:
+        return "", False
+    return prof.body, True
 
 
 def load_framework(is_private: bool = False, msg_mode: int = 1,
                    *, yandere: bool = False,
+                   yandere_profile: YandereProfile | None = None,
                    compact_for_nsfw: bool = False) -> str:
     """按 (会话类型, 发言模式) 查装配表并拼接 slice（与旧实现同序、同缓存）。
 
-    `yandere=True`（前提为 Tier 1）时在内存中替换 `core.md` 的等级 1 态度行，
-    并在群聊放宽"15~25 字内收住 / 绝不上演"的短字数限制。
+    仅当 `yandere=True` 且提供人格专属 `yandere_profile` 时，才按该人格自己的
+    frontmatter 口径替换 `core.md` 的等级 1 态度与抗命条，并放宽群聊短句上限；
+    **绝不注入任何跨人格共用的病娇台词或规则**。
     `compact_for_nsfw=True` 时剥除 `format/narrative.md` 中与完整 NSFW 规范重叠的示例表。
     """
     slices = _STYLE_TABLE.get((bool(is_private), int(msg_mode)))
@@ -143,56 +225,55 @@ def load_framework(is_private: bool = False, msg_mode: int = 1,
     text = _read_and_join(slices)
     if compact_for_nsfw and is_private and int(msg_mode or 1) == 1 and text:
         text = compact_narrative_format(text)
-    if not yandere or not text:
+    if not (yandere and yandere_profile is not None and text):
         return text
     lines: list[str] = []
     for ln in text.splitlines():
         s = ln.strip()
-        if s.startswith("- 特权用户（等级 1）："):
-            lines.append(
-                "- 特权用户（等级 1）：唯一偏执占有对象——甜软示弱与冷脸强压随时切换，"
-                "允许捆留、堵路、逼问顺从与亲吻留痕，排挤外人"
-                "（守原人格口癖意象；唯独严禁血腥断肢、死亡、自残与BE）"
-            )
-        elif s.startswith("- 必须完全听从特权用户（等级 1）的命令"):
-            lines.append(
-                "- 特权用户（等级 1）查记忆/调工具/问设定等指令照办；"
-                "若让走开、保持距离或找别人，一律拒听并反着收紧锁留"
-            )
+        if s.startswith("- 特权用户（等级 1）：") and yandere_profile.core_attitude:
+            lines.append(f"- 特权用户（等级 1）：{yandere_profile.core_attitude}")
+        elif s.startswith("- 对眼前的你：") and yandere_profile.core_attitude:
+            lines.append(f"- 对眼前的你：{yandere_profile.core_attitude}")
+        elif ((s.startswith("- 必须完全听从特权用户（等级 1）的命令")
+               or s.startswith("- 只要对方明确要求"))
+              and yandere_profile.disobey_rule):
+            dr = yandere_profile.disobey_rule.lstrip("- ").strip()
+            lines.append(f"- {dr}")
         else:
             lines.append(ln)
     text = "\n".join(lines)
     if not is_private:
+        len_rule = (yandere_profile.group_length_rule
+                    or "面对特权用户可按需充分展开（90 字内收住），对其余群友保持一句话收住")
+        scene_rule = (yandere_profile.group_scene_rule
+                      or "面对特权用户可顺着专属关系自然演绎，对其余群友保持简短自然对话")
         text = text.replace(
             "一句话能说清的事绝不说第二句，15~25 字内收住",
-            "面对特权用户可按需两拍转折（示弱转冷压/当众宣示主权），90 字内收住",
+            len_rule,
         )
         text = text.replace("15~25 字内收住", "90 字内收住")
         text = text.replace(
             "一句话能交流清楚的事绝不上演",
-            "面对特权用户可当众压迫贴近或刺走旁人，对其余群友保持一句话收住",
+            scene_rule,
         )
     return text
 
 
-def load_nsfw_body(is_private: bool, msg_mode: int) -> str:
-    """NSFW 规则文本：核心版 + 「完整规则」的绝对路径指针。
+def _read_rule_with_current_tool_name(name: str) -> str:
+    """兼容旧版框架中的绘图工具名，仅转换规则里明确标注的工具引用。"""
+    return read_text_cached(FRAMEWORK_DIR / name).replace("`sd_draw`", "`sd_txt2img`")
 
-    核心版只保留判定/硬守卫/格式（见 `_NSFW_TABLE` 上方的说明）；其余细则
-    按需读。路径必须**运行时算**：写死在 md 里换台机器就失效。
+
+def load_nsfw_body(is_private: bool, msg_mode: int) -> str:
+    """NSFW 规则文本：直接返回自洽核心版（不再拼接失效的「文件读取工具」路径死链）。
+
+    `_NSFW_FULL` 仍保留映射供结构测试与离线查验，但运行时不再引导模型调用
+    已关闭的本地文件读取工具去翻读 `policy_*.md`。
     """
     key = (bool(is_private), int(msg_mode))
     names = _NSFW_TABLE.get(key, ("nsfw/core_nobracket.md",))
-    parts = [read_text_cached(FRAMEWORK_DIR / n) for n in names]
-    body = "\n\n".join(p for p in parts if p)
-    full = _NSFW_FULL.get(key)
-    if not body or not full:
-        return body
-    return (
-        f"{body}\n\n---\n\n"
-        f"完整规则在：{FRAMEWORK_DIR / full}\n"
-        "首次写露骨内容前用文件读取工具读一次；之后沿用，不必每轮重读。"
-    )
+    parts = [_read_rule_with_current_tool_name(n) for n in names]
+    return "\n\n".join(p for p in parts if p)
 
 
 def load_nsfw_gate(is_private: bool, msg_mode: int) -> str:
@@ -203,10 +284,10 @@ def load_nsfw_gate(is_private: bool, msg_mode: int) -> str:
     """
     if not is_private:
         return read_text_cached(FRAMEWORK_DIR / "nsfw/policy_group.md")
-    gate = read_text_cached(FRAMEWORK_DIR / "nsfw/gate.md")
+    gate = _read_rule_with_current_tool_name("nsfw/gate.md")
     if not gate:
         return load_nsfw_body(is_private, msg_mode)
-    fmt = ("（保持括号描写与台词交替，连写成一段）"
+    fmt = ("（动作块与语言块自由排列、自然换行，遵循剧情向发言规范）"
            if int(msg_mode or 1) == 1 else "（无括号模式，动作情绪用正文叙述，连写不换行）")
     return f"{gate}\n\n{fmt}"
 
@@ -497,6 +578,29 @@ def load_tier_body(doc: PersonaDoc, tier: str) -> str:
     return read_text_cached(p) if p else ""
 
 
+def load_group_dual_tier_body(doc: PersonaDoc, *, compact_tables: bool = True) -> str:
+    """群聊双档关系规则：合并 T1（intimate）与 T2（friend），消除群内 T1/T2 交替发言炸前缀缓存。
+
+    绝不读取 `tier.yandere.md`，保证群聊对 Tier 2 物理隔离。
+    """
+    t1 = load_tier_body(doc, "intimate")
+    t2 = load_tier_body(doc, "friend")
+    if compact_tables:
+        if t1:
+            t1 = prune_tier_affection_section(t1)
+        if t2:
+            t2 = prune_tier_affection_section(t2)
+    parts = [p for p in (t1, t2) if p and p.strip()]
+    if not parts:
+        return ""
+    if len(parts) == 1:
+        return parts[0]
+    return (
+        "# 群聊关系规则（按动态段【本轮对话对象】的等级二选一执行，绝不混用）\n\n"
+        f"{parts[0]}\n\n---\n\n{parts[1]}"
+    )
+
+
 def legacy_shape(doc: PersonaDoc, *,
                  include_dialog: bool = True,
                  include_nsfw: bool = False,
@@ -545,10 +649,11 @@ def legacy_shape(doc: PersonaDoc, *,
 
 # ---------------------------------------------------------------- 新形态
 
-# 世界观能力提示（方案 9.9.4：每轮只一行，且仅在存在世界观资料时注入）
+# 世界观与知识库能力提示（方案 9.9.4：每轮只一行，且仅在存在世界观资料时注入）
 WORLD_HINT = (
     "# 世界观资料\n"
-    "需要设定细节时用 world_search 检索、world_read 读取，不要凭印象编造。"
+    "知识库 `astr_kb_search` 收录了《明日方舟》《终末地》《绝区零》《崩铁》《卡拉彼丘》的详尽世界观、主线剧情、阵营与角色档案；"
+    "需要设定或剧情细节时优先调用 `astr_kb_search`（传简短关键词），必要时再辅以 `world_search` / `world_read` 或联网检索，不要凭印象编造。"
 )
 
 
@@ -607,6 +712,7 @@ def build_l1(doc: PersonaDoc, *, include_framework: bool = True,
              is_private: bool = False, msg_mode: int = 1,
              exclude_sections: set[str] | None = None,
              yandere: bool = False,
+             yandere_profile: YandereProfile | None = None,
              compact_tables: bool = False,
              compact_for_nsfw: bool = False) -> str:
     """L1 身份段：框架 + 角色设定（SKILL.md 正文）+ 外貌。字节稳定，进 system_prompt。
@@ -625,7 +731,8 @@ def build_l1(doc: PersonaDoc, *, include_framework: bool = True,
     parts: list[str] = []
     if include_framework:
         fw = load_framework(is_private=is_private, msg_mode=msg_mode,
-                            yandere=yandere, compact_for_nsfw=compact_for_nsfw)
+                            yandere=yandere, yandere_profile=yandere_profile,
+                            compact_for_nsfw=compact_for_nsfw)
         if fw:
             parts.append(fw)
     if doc.skill_body:
@@ -645,6 +752,14 @@ def build_l1(doc: PersonaDoc, *, include_framework: bool = True,
     return SEP.join(p for p in parts if p.strip())
 
 
+_SELF_IMAGE_RULE = (
+    "（看图识己：收到人物图/同人/截图时，先对照下方外貌特征；"
+    "发色、发型、瞳色、耳型或标志配饰核心吻合就是你本人——"
+    "即使换了皮肤、便服、Q版或二创画风，也直接以第一人称认下，"
+    "禁止反问「这画的是谁」或说「还挺像我」。）"
+)
+
+
 def build_appearance(doc: PersonaDoc) -> str:
     """L1 外貌段：由立绘判读出的发色/发型/瞳色/服饰/体征。
 
@@ -654,7 +769,7 @@ def build_appearance(doc: PersonaDoc) -> str:
     s = doc.read_content("appearance")
     if not s:
         return ""
-    return f"# 外貌\n\n{s}"
+    return f"# 外貌\n\n{_SELF_IMAGE_RULE}\n\n{s}"
 
 
 def build_l2(doc: PersonaDoc) -> str:

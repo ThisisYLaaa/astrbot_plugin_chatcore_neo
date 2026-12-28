@@ -14,8 +14,8 @@ logger = logging.getLogger("astrbot")
 
 EXT_BEGIN = "<!-- shengli:ext:begin -->"
 EXT_END = "<!-- shengli:ext:end -->"
-MAX_LINE_BYTES = 200
-MAX_TOTAL_BYTES = 400
+MAX_LINE_BYTES = 360
+MAX_TOTAL_BYTES = 600
 
 
 class ExtApi:
@@ -23,23 +23,41 @@ class ExtApi:
 
     def __init__(self, plugin):
         self._plugin = plugin
-        self._suppliers: dict[str, tuple[int, Callable[..., str]]] = {}
+        # name -> (priority, placement, fn), placement in {"dynamic", "stable"}
+        self._suppliers: dict[str, tuple[int, str, Callable[..., str]]] = {}
 
     # ---------------- 只读快照 ----------------
 
+    def active_persona(self, umo: str) -> str:
+        """返回该会话当前绑定的人格 id；拿不到返回空串。"""
+        try:
+            fn = getattr(self._plugin, "_persona_for", None)
+            doc = fn(umo) if callable(fn) else None
+            return str(getattr(doc, "id", "") or "").strip()
+        except Exception:
+            return ""
+
     def session_snapshot(self, umo: str) -> dict:
-        """会话级 NSFW / 发言模式（不含主动消息压制；最终值由 collect 时传入）。"""
+        """会话级 NSFW / 发言模式 / 当前人格（不含主动消息压制；最终值由 collect 时传入）。"""
         try:
             is_private = ":FriendMessage:" in umo
             mode, nsfw = self._plugin._resolve_session_params(umo, is_private)
-            return {"umo": umo, "nsfw": bool(nsfw), "mode": int(mode), "is_private": bool(is_private)}
+            return {
+                "umo": umo,
+                "nsfw": bool(nsfw),
+                "mode": int(mode),
+                "is_private": bool(is_private),
+                "persona": self.active_persona(umo),
+            }
         except Exception:
             return {}
 
     # ---------------- 上下文供应商 ----------------
 
-    def register_context_supplier(self, name: str, fn, priority: int = 0) -> None:
-        self._suppliers[str(name)] = (int(priority), fn)
+    def register_context_supplier(self, name: str, fn, priority: int = 0,
+                                  *, placement: str = "dynamic") -> None:
+        pl = "stable" if str(placement or "").strip().lower() == "stable" else "dynamic"
+        self._suppliers[str(name)] = (int(priority), pl, fn)
 
     def unregister_context_supplier(self, name: str) -> None:
         self._suppliers.pop(str(name), None)
@@ -47,10 +65,14 @@ class ExtApi:
     def suppliers(self) -> list[str]:
         return list(self._suppliers)
 
-    def collect_context_lines(self, umo: str, *, nsfw=None, mode=None) -> list[str]:
+    def collect_context_lines(self, umo: str, *, nsfw=None, mode=None,
+                              placement: str | None = None) -> list[str]:
         out: list[str] = []
         total = 0
-        for name, (_, fn) in sorted(self._suppliers.items(), key=lambda kv: -kv[1][0]):
+        want = str(placement).strip().lower() if placement is not None else None
+        for name, (_, pl, fn) in sorted(self._suppliers.items(), key=lambda kv: -kv[1][0]):
+            if want is not None and pl != want:
+                continue
             try:
                 text = fn(umo, nsfw=nsfw, mode=mode) or ""
             except Exception:

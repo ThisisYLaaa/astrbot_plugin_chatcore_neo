@@ -170,8 +170,8 @@ def _norm_override(values: dict) -> dict:
 #   * 会话配置（instances/<实例>/proactive/state.json 的 overrides）：
 #     这个会话要不要开口，以及它自己覆盖的间隔/空闲/免打扰/静默上限。
 #
-# 会话属于哪个实例**不单独存**：由 umo 前缀决定（`Banyan:GroupMessage:1`
-# → Banyan）。于是人格、记忆组、TTS 等一切"按实例"的东西自动跟着走，
+# 会话属于哪个实例**不单独存**：由 umo 前缀决定（`BotA:GroupMessage:1`
+# → BotA）。于是人格、记忆组、TTS 等一切"按实例"的东西自动跟着走，
 # 而这里只关心"这个会话要不要、什么时候开口"。
 SETTINGS_PATH = PROACTIVE_DIR / "settings.json"
 
@@ -429,11 +429,16 @@ class ProactiveScheduler:
     def forget(self, umo: str) -> bool:
         """从账本里删除一个会话（活跃度与连发计数一并清掉）。返回是否真删了。"""
         umo = str(umo)
-        hit = self.state.sessions.pop(umo, None) is not None
-        if hit:
-            self._dirty = True
-            self.save(force=True)
-        return hit
+        activity = self.state.sessions.pop(umo, None)
+        if activity is None:
+            return False
+        self._dirty = True
+        self.save(force=True)
+        if self._dirty:
+            # save() 失败会保留脏标记。恢复内存中的记录，让管理页可以重试。
+            self.state.sessions[umo] = activity
+            raise OSError("主动消息账本写入失败，请检查日志后重试")
+        return True
 
     # ------------------------------------------------------------ 判定
     def should_emit(self, umo: str, now: float | None = None) -> tuple[bool, str]:
@@ -647,15 +652,42 @@ class ProactiveScheduler:
 # 主动消息的提示文本：**必须用消息级 `_no_save`**（硬性约束 3），
 # 否则每发一条主动消息，历史里就多一条人造用户发言。
 SIMULATED_USER_TEXT = (
-    "[系统] 现在轮到你主动开口了。请自然地起个话头，"
-    "不要提及这条系统提示，也不要复述它。"
+    "（周围安静了一阵子，对方此刻并没有发消息，也可能还在忙或没醒。"
+    "顺着此刻的时段、你的心情或上一回聊过的事，像留一条轻松的消息一样，"
+    "自然地起个话头说一句话，不要把这当成对方刚醒来或刚找你。）"
 )
+
+
+def build_proactive_prompt(idle_minutes: float = 0.0, *,
+                           is_group: bool = False) -> str:
+    """按静默时长与私聊/群聊生成自然的主动开口情境句（不含 [系统] 与否定禁令）。"""
+    mins = max(0.0, float(idle_minutes or 0.0))
+    if mins >= 120:
+        hrs = round(mins / 60.0)
+        ago = f"约 {hrs} 小时"
+    elif mins >= 85:
+        ago = "约一个半小时"
+    elif mins >= 45:
+        ago = f"约 {int(round(mins))} 分钟"
+    else:
+        ago = "一阵子"
+    if is_group:
+        return (
+            f"（群里安静了{ago}，此刻并没有人发消息。像平时在群里混的熟人一样，"
+            "顺着此刻的时段、你刚想到的日常小事或吐槽，面向整个群随口冒个泡说一句话，"
+            "不要单独点名或追问某一个群友在干嘛，也不要假设谁刚醒来或刚在叫你。）"
+        )
+    return (
+        f"（已经安静了{ago}，对方此刻并没有发消息，可能还在睡、在忙或没看手机。"
+        "顺着此刻的时段、你的心情或上一回聊过的事，像轻巧地留一句话等对方有空再看一样，"
+        "自然地找对方说一句话——不要把这条提示当成对方刚醒来或刚找你。）"
+    )
 
 
 def _find_adapter(context: Any, platform_name: str) -> Any:
     """按平台名找到适配器实例。
 
-    UMO 的第一段是 `PlatformMetadata.**id**`（例如 "Banyan" / "Sui"），
+    UMO 的第一段是 `PlatformMetadata.**id**`（例如 "BotA" / "BotB"），
     而 `name` 是平台**类型**（多个适配器都叫 "aiocqhttp"），
     所以必须按 id 匹配。
     """
@@ -676,8 +708,8 @@ def _find_adapter(context: Any, platform_name: str) -> Any:
 
     if platform_name:
         # **先按 id 匹配**：UMO 的第一段是 `platform_meta.id`（本机
-        # id=Banyan/Sui，而两个适配器的 name 都是 aiocqhttp）。
-        # 若先按 name 匹配，Sui 的会话会选中 Banyan 适配器 → 以错误的
+        # id=BotA/BotB，而两个适配器的 name 都是 aiocqhttp）。
+        # 若先按 name 匹配，BotB 的会话会选中 BotA 适配器 → 以错误的
         # umo 甚至错误的账号发出主动消息。
         for inst in insts:
             m = meta_of(inst)
@@ -688,6 +720,103 @@ def _find_adapter(context: Any, platform_name: str) -> Any:
             if m is not None and str(getattr(m, "name", "")) == platform_name:
                 return inst
     return insts[0] if len(insts) == 1 else None
+
+
+def _find_adapter_exact(context: Any, platform_id: str) -> Any:
+    """严格按 `PlatformMetadata.id` 匹配适配器实例（不做单实例兜底）。"""
+    if not platform_id:
+        return None
+    try:
+        mgr = getattr(context, "platform_manager", None)
+        insts = list(getattr(mgr, "platform_insts", None) or [])
+    except Exception:
+        return None
+    for inst in insts:
+        try:
+            m = inst.meta()
+        except Exception:
+            m = None
+        if m is not None and str(getattr(m, "id", "")) == platform_id:
+            return inst
+    return None
+
+
+def is_adapter_online(context: Any, platform_id: str, *, self_id: str = "") -> bool:
+    """同步快速判定适配器当前是否在线连接。
+
+    无 `platform_manager`（如离线单测环境）时 fail-open 返回 True。
+    对于 aiocqhttp 反向 WS 适配器，直接检查 `_wsr_api_clients` 是否存在活跃连接。
+    """
+    if context is None or getattr(context, "platform_manager", None) is None:
+        return True
+    adapter = _find_adapter_exact(context, platform_id)
+    if adapter is None:
+        return False
+    status = getattr(adapter, "status", None)
+    if status is not None:
+        st_val = str(getattr(status, "value", status)).strip().lower()
+        if st_val in ("stopped", "error", "pending"):
+            return False
+    client = (
+        adapter.get_client()
+        if callable(getattr(adapter, "get_client", None))
+        else getattr(adapter, "bot", None)
+    )
+    if client is not None and hasattr(client, "_wsr_api_clients"):
+        http_api = getattr(getattr(client, "_api", None), "_http_api", None)
+        has_http = bool(getattr(http_api, "_api_root", None))
+        wsr = getattr(client, "_wsr_api_clients", None)
+        if isinstance(wsr, dict) and not has_http:
+            if not wsr:
+                return False
+            sid = str(self_id or "").strip()
+            if sid and len(wsr) > 1 and sid not in wsr and "*" not in wsr:
+                return False
+            return True
+    return True
+
+
+async def probe_adapter_online(
+    context: Any,
+    platform_id: str,
+    *,
+    self_id: str = "",
+    timeout: float = 2.0,
+) -> bool:
+    """异步探活适配器（先做同步 WS 检查，再对 OneBot 调一次 `get_status`）。"""
+    if not is_adapter_online(context, platform_id, self_id=self_id):
+        return False
+    if context is None or getattr(context, "platform_manager", None) is None:
+        return True
+    adapter = _find_adapter_exact(context, platform_id)
+    if adapter is None:
+        return False
+    client = (
+        adapter.get_client()
+        if callable(getattr(adapter, "get_client", None))
+        else getattr(adapter, "bot", None)
+    )
+    api = getattr(client, "api", None) if client is not None else None
+    call_action = getattr(api, "call_action", None)
+    if client is not None and hasattr(client, "_wsr_api_clients") and callable(call_action):
+        params: dict[str, Any] = {}
+        sid = str(self_id or "").strip()
+        if sid.isdigit():
+            params["self_id"] = int(sid)
+        try:
+            res = await asyncio.wait_for(call_action("get_status", **params), timeout=timeout)
+            if isinstance(res, dict) and res.get("online") is False:
+                return False
+        except Exception as e:
+            try:
+                from aiocqhttp.exceptions import ApiNotAvailable as _ApiNotAvailable
+            except Exception:
+                _ApiNotAvailable = None
+            if _ApiNotAvailable is not None and isinstance(e, _ApiNotAvailable):
+                return False
+            # WS 连接仍在，超时等偶发错误按在线放行（fail-open）
+            return True
+    return True
 
 
 def build_message(template: compat.EventTemplate, text: str,

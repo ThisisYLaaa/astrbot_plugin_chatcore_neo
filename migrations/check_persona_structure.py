@@ -69,7 +69,7 @@ MIN_BYTES = {
     "content/appearance.md": 120,
 }
 MIN_TIER_BYTES = 400
-PREFIXES = ("sr_", "zzz_", "gi_", "arke_", "nte_", "strinova_", "diy_")
+PREFIXES = ("sr_", "zzz_", "gi_", "ak_", "arke_", "nte_", "strinova_", "diy_")
 
 
 @dataclass

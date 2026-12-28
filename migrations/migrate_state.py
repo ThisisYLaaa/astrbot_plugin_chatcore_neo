@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -32,7 +33,7 @@ sys.path.insert(0, str(PLUGIN))
 from core.paths import STATE_DIR  # noqa: E402
 from core.persona import PersonaService  # noqa: E402
 
-OLD = Path(r"I:\Program Files\AstrBot\Astrbot_Env\.astrbot\data\plugin_data\lili_state")
+OLD = Path(os.environ.get("CHATCORE_OLD_STATE", ""))
 REPORT = Path(__file__).resolve().parent / "state_migration_report.json"
 
 SPECIAL = ("_session_persona.json", "_session_initialized.json",

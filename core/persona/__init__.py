@@ -16,7 +16,8 @@ from .registry import (FRAMEWORK_NOTICE, INJECT_POLICIES, LAYERS, SectionSpec,
                        unregister_section)
 from .render import (build_appearance, build_l1, build_l2, build_stable_segment,
                      build_world_hint, legacy_shape, load_framework,
-                     load_nsfw_body, load_tier_body, resolve_lore_section)
+                     load_group_dual_tier_body, load_nsfw_body, load_tier_body,
+                     resolve_lore_section)
 from .service import PersonaService
 
 __all__ = [
@@ -33,7 +34,7 @@ __all__ = [
     # render
     "build_l1", "build_l2", "build_appearance", "build_stable_segment",
     "build_world_hint", "legacy_shape", "load_framework", "load_nsfw_body",
-    "load_tier_body", "resolve_lore_section",
+    "load_tier_body", "load_group_dual_tier_body", "resolve_lore_section",
     # doctor
     "run_doctor", "DoctorReport", "Issue",
     # authoring

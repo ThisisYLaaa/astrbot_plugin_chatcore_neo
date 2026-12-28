@@ -8,7 +8,7 @@
 所以这个脚本**不是**必需品 —— 它是给下面三件事用的：
 
   1. **缩体积**：思考块在 `data_v4.db` 里是死重量（请求时剥掉，但落库还在）。
-     实测 `Banyan:FriendMessage:179778575` 一条会话 2.0 MB，其中思考占大头；
+     实测 `BotA:FriendMessage:100000001` 一条会话 2.0 MB，其中思考占大头；
   2. **落盘级净化**：以后关掉插件开关、或换用别的插件读这份历史时，
      库里也是干净的；
   3. **状态日志**：插件自己的 `state/<umo>/<persona>.json` 里的
@@ -21,10 +21,10 @@
     python migrations/purge_reasoning_pollution.py
 
     # 只处理一个会话
-    python migrations/purge_reasoning_pollution.py --umo "Banyan:FriendMessage:179778575"
+    python migrations/purge_reasoning_pollution.py --umo "BotA:FriendMessage:100000001"
 
     # 真的写回（先自动备份 db 与状态文件）
-    python migrations/purge_reasoning_pollution.py --umo "Banyan:FriendMessage:179778575" --apply
+    python migrations/purge_reasoning_pollution.py --umo "BotA:FriendMessage:100000001" --apply
 
     # 只清状态文件 / 只清数据库
     python migrations/purge_reasoning_pollution.py --apply --state-only
@@ -238,7 +238,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description="清理会话历史里的模型思考块与安全拒答（默认 dry-run）")
     ap.add_argument("--umo", default="",
-                    help="只处理某个会话（如 Banyan:FriendMessage:179778575）；"
+                    help="只处理某个会话（如 BotA:FriendMessage:100000001）；"
                          "留空 = 所有会话")
     ap.add_argument("--apply", action="store_true", help="真的写回（默认只报告）")
     ap.add_argument("--db-only", action="store_true", help="只清数据库")

@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 from pathlib import Path
@@ -30,6 +31,20 @@ from typing import Any
 _MAX_ENTRIES = 1200
 _KEEP_SEC = 24 * 3600
 _COMPACT_AFTER = 200          # 追加这么多行后整体重写一次
+
+# 上游可能把工具调用标记误写进正文（<tool_call> / DSML 全角 invoke 等）。
+# 组内近况只该存自然语言回复，绝不把这类坏回合再注入其他会话。
+_TOOL_LEAK_RE = re.compile(
+    r"<\s*/?\s*(?:tool_call|function_call)\b"
+    r"|<\s*\|?\s*tool[_\u2581]?call"
+    r"|<\s*\uff5c[^>]{0,64}(?:tool_calls?|invoke)\b"
+    r"|\uff5c\s*(?:tool_calls?|invoke)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_tool_leak_reply(text: str) -> bool:
+    return bool(_TOOL_LEAK_RE.search(str(text or "")))
 
 
 class GroupJournal:
@@ -60,14 +75,20 @@ class GroupJournal:
                     continue
                 if not isinstance(e, dict):
                     continue
+                reply = str(e.get("a") or "")
+                if _is_tool_leak_reply(reply):
+                    # 历史坏记录在载入时直接丢弃：即便旧版曾写回磁盘，
+                    # 新进程也不会把它们再注入任何会话。
+                    continue
                 out.append({
                     "g": str(e.get("g") or ""),
                     "u": str(e.get("u") or ""),
                     "uid": str(e.get("uid") or ""),
                     "t": float(e.get("t") or 0),
                     "q": str(e.get("q") or ""),
-                    "a": str(e.get("a") or ""),
+                    "a": reply,
                     "p": str(e.get("p") or ""),
+                    "nsfw": bool(e.get("nsfw", False)),
                 })
             self._entries = out[-_MAX_ENTRIES:]
 
@@ -100,13 +121,15 @@ class GroupJournal:
     # ------------------------------------------------------------ 写
     def add(self, group: str, umo: str, uid: str,
             user: str, reply: str, ts: float | None = None,
-            persona: str = "") -> None:
+            persona: str = "", *, nsfw: bool = False) -> None:
         group = str(group or "").strip()
         if not group or group == umo:
             return
         user = str(user or "").strip()
         reply = str(reply or "").strip()
         if not user and not reply:
+            return
+        if _is_tool_leak_reply(reply):
             return
         entry: dict[str, Any] = {
             "g": group, "u": str(umo), "uid": str(uid),
@@ -116,6 +139,8 @@ class GroupJournal:
         pid = str(persona or "").strip()
         if pid:
             entry["p"] = pid
+        if nsfw:
+            entry["nsfw"] = True
         with self._lock:
             self._entries.append(entry)
             try:
@@ -134,11 +159,12 @@ class GroupJournal:
     # ------------------------------------------------------------ 读
     def recent(self, group: str, uid: str, *, exclude_umo: str = "",
                window_sec: float = 3600.0, limit: int = 5,
-               persona: str = "") -> list[dict]:
+               persona: str = "", include_nsfw: bool = True) -> list[dict]:
         """同一组、同一用户、**其他会话**、窗口内最近 N 条（时间正序返回）。
 
         传入 `persona` 时，只返回同人格产生的条目（未带人格标签的历史旧条目
         也一起过滤，避免切换人格后把旧人格在别的会话里说的话当成当前人格）。
+        `include_nsfw=False` 时跳过来自 NSFW 回合的条目，防全年龄群聊偷渡。
         """
         group = str(group or "").strip()
         uid = str(uid or "").strip()
@@ -150,7 +176,8 @@ class GroupJournal:
             hits = [e for e in self._entries
                     if e["g"] == group and e["uid"] == uid
                     and e["u"] != exclude_umo and e["t"] >= cutoff
-                    and (not pid or (e.get("p") or "") == pid)]
+                    and (not pid or (e.get("p") or "") == pid)
+                    and (include_nsfw or not bool(e.get("nsfw", False)))]
         hits.sort(key=lambda e: e["t"])
         return hits[-max(1, int(limit)):]
 

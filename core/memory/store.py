@@ -38,6 +38,7 @@ from ..db import (connection, open_ready, pack_vec, to_f32, transaction,
                   unpack_vec)
 from ..paths import MEMORY_DIR
 from .hygiene import scrub_refusal_claims
+from .nsfw import is_nsfw_atom
 
 # `math.sumprod`（3.12+）在 C 层做点积，比手写 Python 循环快数倍；
 # 拿不到就退回循环，行为完全一致。
@@ -186,7 +187,7 @@ def _warn_dim(a, b) -> None:
     logging.getLogger("astrbot").warning(
         f"[chatcore_neo] 向量维度不一致（{len(a)} vs {len(b)}），"
         f"该记忆不会参与召回 —— embedding 模型可能被换过，"
-        f"建议清空记忆重建（/persona forget）")
+        f"建议清空记忆重建（/mem forget）")
 
 
 def _batch_cosine(query_vec, atoms) -> list[float]:
@@ -312,11 +313,15 @@ class MemoryStore:
             try:
                 with connection(self.db_path) as con:
                     rows = con.execute(
-                        "SELECT * FROM atoms WHERE umo=? ORDER BY ts, rowid",
+                        "SELECT * FROM atoms WHERE umo=?",
                         (umo,)).fetchall()
                 atoms = [_row_to_atom(r) for r in rows]
-            except Exception:
-                atoms = []
+                atoms.sort(key=lambda a: a.ts)
+            except Exception as e:
+                import logging
+                logging.getLogger("astrbot").warning(
+                    f"[chatcore_neo] 读取记忆失败 umo={umo!r} 错误={e!r}")
+                return []
         self._cache[umo] = atoms
         return atoms
 
@@ -419,7 +424,8 @@ class MemoryStore:
                persona: str | None = "", uid: str | None = "",
                prefer_persona: str = "", other_factor: float = 1.0,
                strict_persona: bool = False, kind_decay: bool = True,
-               superseded_factor: float = 1.0
+               superseded_factor: float = 1.0,
+               exclude_nsfw: bool = False
                ) -> list[tuple[MemoryAtom, float]]:
         """向量 Top-K 召回。
 
@@ -440,6 +446,8 @@ class MemoryStore:
         # 先按 persona/uid 过滤（布尔掩码，不进矩阵），再整批算余弦
         keep: list[MemoryAtom] = []
         for a in atoms:
+            if exclude_nsfw and is_nsfw_atom(a):
+                continue
             if persona and a.persona and a.persona != persona:
                 continue
             if uid and a.uid and a.uid != uid:

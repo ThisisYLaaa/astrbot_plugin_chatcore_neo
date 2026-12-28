@@ -4,8 +4,8 @@ import json
 import sys
 from pathlib import Path
 
-PLUGIN = Path(r"I:\Program Files\AstrBot\Astrbot_Env\.new_env\data\plugins\astrbot_plugin_chatcore_neo")
-PDATA = Path(r"I:\Program Files\AstrBot\Astrbot_Env\.new_env\data\plugin_data\chatcore_neo")
+PLUGIN = Path(__file__).resolve().parent.parent
+PDATA = PLUGIN.parent.parent / "plugin_data" / "chatcore_neo"
 sys.path.insert(0, str(PLUGIN.parent))
 sys.path.insert(0, str(PLUGIN))
 
@@ -25,36 +25,36 @@ class Doc:
 
 def main() -> int:
     fake = {"platform": [
-        {"id": "Banyan", "type": "aiocqhttp", "enable": True},
-        {"id": "Sui", "type": "aiocqhttp", "enable": True},
-        {"id": "鲨鱼", "type": "aiocqhttp", "enable": False},
+        {"id": "BotA", "type": "aiocqhttp", "enable": True},
+        {"id": "BotB", "type": "aiocqhttp", "enable": True},
+        {"id": "BotC", "type": "aiocqhttp", "enable": False},
     ]}
     st = InstanceStore(fake)
     print("discover:", [d["id"] for d in st.discover()])
     print("loaded  :", st.loaded_ids())
     print("default :", st.default_id())
-    print("banyan  :", st.meta("Banyan"))
-    print("shayu   :", st.meta("鲨鱼"))
+    print("BotA    :", st.meta("BotA"))
+    print("BotC    :", st.meta("BotC"))
 
     pool = PersonaPool(INSTANCES_DIR)
-    print("Banyan grants:", len(pool.grants("Banyan")))
-    print("Sui grants   :", pool.grants("Sui"))
-    print("sui has diy_sui:", pool.is_available("Sui", "diy_sui"))
-    print("sui has celestia:", pool.is_available("Sui", "celestia"))
+    print("BotA grants:", len(pool.grants("BotA")))
+    print("BotB grants   :", pool.grants("BotB"))
+    print("sui has diy_sui:", pool.is_available("BotB", "diy_sui"))
+    print("sui has celestia:", pool.is_available("BotB", "celestia"))
 
     docs = [Doc({"id": p.name, "display_name": p.name})
             for p in (PDATA / "personas").iterdir() if p.is_dir()]
-    m = pool.matrix(docs, [{"id": "Banyan"}, {"id": "Sui", "enabled": False}])
+    m = pool.matrix(docs, [{"id": "BotA"}, {"id": "BotB", "enabled": False}])
     print("matrix insts:", [(r["id"], len(r["grants"])) for r in m["instances"]])
     print("matrix personas:", len(m["personas"]))
-    d = pool.resolve_default("Sui", docs, "celestia")
-    print("Sui default resolves to:", getattr(d, "id", None))
+    d = pool.resolve_default("BotB", docs, "celestia")
+    print("BotB default resolves to:", getattr(d, "id", None))
 
-    cfg_b = json.loads((INSTANCES_DIR / "Banyan" / "config.json").read_text("utf-8-sig"))
-    cfg_s = json.loads((INSTANCES_DIR / "Sui" / "config.json").read_text("utf-8-sig"))
-    print("Banyan privilege:", cfg_b.get("privilege_uid"),
+    cfg_b = json.loads((INSTANCES_DIR / "BotA" / "config.json").read_text("utf-8-sig"))
+    cfg_s = json.loads((INSTANCES_DIR / "BotB" / "config.json").read_text("utf-8-sig"))
+    print("BotA privilege:", cfg_b.get("privilege_uid"),
           "attention:", cfg_b.get("enable_attention"))
-    print("Sui    privilege:", cfg_s.get("privilege_uid"),
+    print("BotB    privilege:", cfg_s.get("privilege_uid"),
           "attention:", cfg_s.get("enable_attention"),
           "persona_current:", cfg_s.get("persona_current"))
     return 0

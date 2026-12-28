@@ -153,6 +153,7 @@ class GraphExtractor:
                     "canonical_summary": summary,
                     "graph_confidence": confidence,
                     "source_window": metadata.get("source_window"),
+                    "nsfw": bool(metadata.get("nsfw", False)),
                 },
             ))
 

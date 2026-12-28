@@ -35,9 +35,11 @@ from typing import Any, Iterable
 DEFAULT_TOOL_NAMES = ("world_read", "world_search", "world_list",
                       "persona_list", "persona_switch",
                       "memory_search", "memory_note",
-                      # 剧情 flag 的两个工具：结果里带着大纲全文，留着只会
-                      # 每轮重复占上下文（大纲本来就由 temp 分块注入）。
-                      "nsfw_plot_start", "nsfw_plot_end")
+                      "cross_session_recent", "character_lookup",
+                      "memory_graph_explore", "recent_history_search",
+                      # 剧情 flag 与动态 NSFW 状态工具：结果里带着大纲/完整规则全文，留着只会
+                      # 每轮重复占上下文（实际由动态段 temp 分块按需注入）。
+                      "nsfw_plot_start", "nsfw_plot_end", "nsfw_state")
 
 PLACEHOLDER = "[此前读取的规则/设定全文已剥离，以当前注入的内容为准]"
 
@@ -74,7 +76,26 @@ _REMINDER_RE = re.compile(r"<system_reminder>.*?</system_reminder>", re.DOTALL)
 _IDENTITY_RE = re.compile(r"User ID:\s*([^\s,，]*)\s*[，,]\s*Nickname:\s*([^\n<]*)")
 
 
-def _speaker_tag(reminder_block: str) -> str:
+def _is_group_context_reminder(block: str) -> bool:
+    """识别 AstrBot 内置 `group_chat_context` 注入的群聊流水 `<system_reminder>`。"""
+    return (
+        "group chat context" in block
+        or "--- BEGIN CONTEXT---" in block
+        or "--- END CONTEXT ---" in block
+    )
+
+
+def _compact_mmdd_hhmm(reminder_block: str) -> str:
+    """提取 `[MM-DD HH:MM]` 紧凑时间前缀；无日期行返回空串。"""
+    m = _DATE_RE.search(reminder_block)
+    if not m:
+        return ""
+    ymd = m.group(1)
+    hhmm = m.group(2)
+    return f"[{ymd[5:]} {hhmm}]"
+
+
+def _speaker_tag(reminder_block: str, *, keep_time: bool = False) -> str:
     """从 reminder 块里提取说话人身份，生成轻量标签；无身份行返回空串。"""
     m = _IDENTITY_RE.search(reminder_block)
     if not m:
@@ -82,12 +103,18 @@ def _speaker_tag(reminder_block: str) -> str:
     uid = (m.group(1) or "").strip()
     nick = (m.group(2) or "").strip()
     if uid and nick:
-        return f"（说话人：{nick}，uid {uid}）"
-    if uid:
-        return f"（说话人 uid {uid}）"
-    if nick:
-        return f"（说话人：{nick}）"
-    return ""
+        tag = f"（说话人：{nick}，uid {uid}）"
+    elif uid:
+        tag = f"（说话人 uid {uid}）"
+    elif nick:
+        tag = f"（说话人：{nick}）"
+    else:
+        return ""
+    if keep_time:
+        ts = _compact_mmdd_hhmm(reminder_block)
+        if ts:
+            return f"{ts}{tag}"
+    return tag
 
 
 # 私聊用的时间行（框架原文）：`Current datetime: 2026-10-01 17:42 (CST), Weekday: Thursday`
@@ -113,20 +140,30 @@ def _time_tag(reminder_block: str) -> str:
     return f"[{m.group(1)}{week} {m.group(2)}]"
 
 
-def _transform_text(text: str, *, private: bool = False) -> str:
+def _transform_text(text: str, *, private: bool = False,
+                    keep_group_ctx: bool = False,
+                    keep_group_time: bool = False) -> str:
     """把文本里的 reminder 块替换为标签（无身份的块替换为空），再收拾空白。
 
-    群聊（默认）：身份行 → `（说话人：昵称，uid xxx）`；
+    群聊（默认）：身份行 → `（说话人：昵称，uid xxx）`（`keep_group_time=True` 时带 `[MM-DD HH:MM]`）；
+    `keep_group_ctx=True` 时保留 `group_chat_context` 原文块，避免下一轮追问断片；
     私聊（`private=True`）：身份行丢弃、datetime → `[2026-10-01 周四 17:42]`。
     """
-    if private:
-        t = _REMINDER_RE.sub(lambda m: _time_tag(m.group(0)), text)
-    else:
-        t = _REMINDER_RE.sub(lambda m: _speaker_tag(m.group(0)), text)
+    def _repl(m: re.Match) -> str:
+        blk = m.group(0)
+        if keep_group_ctx and not private and _is_group_context_reminder(blk):
+            return blk
+        if private:
+            return _time_tag(blk)
+        return _speaker_tag(blk, keep_time=keep_group_time)
+
+    t = _REMINDER_RE.sub(_repl, text)
     return re.sub(r"\n{3,}", "\n\n", re.sub(r"[ \t]+\n", "\n", t)).strip()
 
 
-def _clean_message_content(content, removed: list, *, private: bool = False):
+def _clean_message_content(content, removed: list, *, private: bool = False,
+                           keep_group_ctx: bool = False,
+                           keep_group_time: bool = False):
     """处理单条消息的 content（str 或分块 list），返回清理后的新值。
 
     `private=True` 时按私聊规则改（丢身份、留时间）。
@@ -135,7 +172,10 @@ def _clean_message_content(content, removed: list, *, private: bool = False):
     if isinstance(content, str):
         if "<system_reminder>" not in content:
             return content
-        cleaned = _transform_text(content, private=private)
+        cleaned = _transform_text(
+            content, private=private,
+            keep_group_ctx=keep_group_ctx,
+            keep_group_time=keep_group_time)
         if not cleaned:
             return content          # 全文就是 reminder：还原，别发空消息
         removed[0] += len(content) - len(cleaned)
@@ -151,7 +191,10 @@ def _clean_message_content(content, removed: list, *, private: bool = False):
             if t is None or "<system_reminder>" not in t:
                 new_parts.append(p)
                 continue
-            cleaned = _transform_text(t, private=private)
+            cleaned = _transform_text(
+                t, private=private,
+                keep_group_ctx=keep_group_ctx,
+                keep_group_time=keep_group_time)
             if not cleaned:             # 无标签可留（如群聊流水块）：整块删除
                 part_removed += len(t)
                 continue
@@ -159,6 +202,8 @@ def _clean_message_content(content, removed: list, *, private: bool = False):
             if isinstance(p, dict):
                 p = dict(p)
                 p["text"] = cleaned
+            elif isinstance(p, str):
+                p = cleaned
             new_parts.append(p)
         if not new_parts:
             return content          # 清完全空：还原（净减少计 0）
@@ -177,21 +222,33 @@ def _part_text(p):
 
 
 def strip_system_reminders(contexts: list, *,
-                           private: bool = False) -> tuple[list, int]:
+                           private: bool = False,
+                           keep_recent_group_ctx: int = 0,
+                           keep_group_time: bool = False) -> tuple[list, int]:
     """原地改写历史消息里的 `<system_reminder>` 块。
 
     身份行（User ID / Nickname）压成一行说话人标签保留；Group name /
-    datetime / 群聊流水块删除。`private=True`（私聊会话）时改为：
-    身份行丢弃、datetime 压成 `[2026-10-01 周四 17:42]` 保留
-    （群聊的时间由 `_live` 流水前缀兜底，私聊没有 `_live`）。
+    datetime / 群聊流水块删除（当 `keep_recent_group_ctx > 0` 时，保留最近 N 条
+    user 历史里的 `group_chat_context` 块；当 `keep_group_time=True` 时在群聊
+    说话人标签前保留 `[MM-DD HH:MM]` 时间线索）。
+    `private=True`（私聊会话）时改为：身份行丢弃、datetime 压成
+    `[2026-10-01 周四 17:42]` 保留（群聊的时间由 `_live` 与紧凑时间戳兜底）。
     content 为字符串或分块列表（多模态形态）都能处理；图片等非文本分块
     原样保留。返回 (同一个 list, 净减少的字符数)。幂等：标签不含 reminder
-    标记，重复执行零改动。
+    标记（被策略刻意保留的近期群聊流水块除外），重复执行不累加改动。
     """
     if not contexts:
         return contexts, 0
+    keep_indices: set[int] = set()
+    if not private and keep_recent_group_ctx > 0:
+        user_idxs = [
+            i for i, ctx in enumerate(contexts)
+            if isinstance(ctx, dict) and ctx.get("role") == "user"
+        ]
+        keep_indices = set(user_idxs[-int(keep_recent_group_ctx):])
+
     removed = [0]
-    for ctx in contexts:
+    for idx, ctx in enumerate(contexts):
         if not isinstance(ctx, dict):
             continue
         content = ctx.get("content")
@@ -204,8 +261,11 @@ def strip_system_reminders(contexts: list, *,
                 continue
         else:
             continue
-        ctx["content"] = _clean_message_content(content, removed,
-                                                private=private)
+        ctx["content"] = _clean_message_content(
+            content, removed,
+            private=private,
+            keep_group_ctx=(idx in keep_indices),
+            keep_group_time=(not private and bool(keep_group_time)))
     return contexts, removed[0]
 
 
@@ -623,6 +683,70 @@ def quarantine_refusals(contexts: list, *,
     return out, hit
 
 
+def strip_history_markers(contexts: list, *,
+                          roles: Iterable[str] = ("assistant",)) -> tuple[list, int]:
+    """把历史 assistant 正文里残留的 `[[reply:...]]` / `[引用:...]` / `[[at:...]]` 剥除，防止模型跨轮模仿。
+
+    只动 `roles` 里列出的角色（默认 assistant）的文本分块，不动 `think` 块与 `user` 原文；
+    若整条正文只剩标记且无其它非思考正文，则保留原样以免制造空消息。幂等。
+    """
+    from .output import has_marker_tokens, strip_marker_tokens
+    if not contexts:
+        return contexts, 0
+    roles_set = {str(r) for r in roles}
+    hit = 0
+    out: list = []
+    for ctx in contexts:
+        if not isinstance(ctx, dict) or ctx.get("role") not in roles_set:
+            out.append(ctx)
+            continue
+        content = ctx.get("content")
+        if isinstance(content, str):
+            if not has_marker_tokens(content):
+                out.append(ctx)
+                continue
+            cleaned = strip_marker_tokens(content)
+            if not cleaned:
+                out.append(ctx)
+                continue
+            msg = dict(ctx)
+            msg["content"] = cleaned
+            out.append(msg)
+            hit += 1
+        elif isinstance(content, list):
+            if not any(has_marker_tokens(_part_text(p) or "") for p in content):
+                out.append(ctx)
+                continue
+            new_parts: list = []
+            changed = False
+            for p in content:
+                t = _part_text(p)
+                if t is None or not has_marker_tokens(t):
+                    new_parts.append(p)
+                    continue
+                cleaned = strip_marker_tokens(t)
+                changed = True
+                if not cleaned:
+                    continue
+                if isinstance(p, dict):
+                    np = dict(p)
+                    np["text"] = cleaned
+                    new_parts.append(np)
+                else:
+                    new_parts.append(cleaned)
+            has_text_left = any((_part_text(x) or "").strip() for x in new_parts)
+            if not changed or (not has_text_left and not ctx.get("tool_calls")):
+                out.append(ctx)
+                continue
+            msg = dict(ctx)
+            msg["content"] = new_parts if new_parts else None
+            out.append(msg)
+            hit += 1
+        else:
+            out.append(ctx)
+    return out, hit
+
+
 # ---------------------------------------------------------------- 发送侧剥离
 #
 # 为什么"请求前改 req.contexts"是错的（2026-11-25 回归复盘）
@@ -650,7 +774,188 @@ def quarantine_refusals(contexts: list, *,
 # `context_query = copy.deepcopy(self._ensure_message_to_dicts(contexts))`，
 # 动的是深拷贝副本，回不到 `run_context.messages`。
 SEND_SIDE_STRIP_ENABLED = True
+_SEND_SIDE_HOOK_VERSION = 3
 _SEND_SIDE_STRIP_INSTALLED = False
+_LOCAL_SWITCH_MARKERS: dict[str, dict] = {}
+
+
+def _msg_sig(msg: Any) -> str:
+    """提取单条对话消息的稳定短指纹，用于识别模式切换前的历史分界。"""
+    if not isinstance(msg, dict):
+        return ""
+    role = str(msg.get("role") or "").strip().lower()
+    if not role or role == "system":
+        return ""
+    body = " ".join(_plain_text(msg.get("content")).split())[:120]
+    if not body:
+        tcs = msg.get("tool_calls") or []
+        if isinstance(tcs, list) and tcs:
+            names = [str(((tc.get("function") or {}).get("name")) or "")
+                     for tc in tcs if isinstance(tc, dict)]
+            body = "tools:" + ",".join(n for n in names if n)[:80]
+    if not body:
+        return ""
+    return f"{role}:{body}"
+
+
+def context_tail_sigs(contexts: list | None, max_tail: int = 2) -> list[str]:
+    """抽取 `req.contexts` 末尾非 system 消息的指纹列表（至多 `max_tail` 条）。"""
+    sigs: list[str] = []
+    for ctx in (contexts or []):
+        s = _msg_sig(ctx)
+        if s:
+            sigs.append(s)
+    return sigs[-max(1, int(max_tail or 2)):]
+
+
+def _switch_marker_store() -> dict[str, dict]:
+    """取与发送侧钩子共享的切换分界标记表（避免双重 import 模块分裂）。"""
+    import sys
+    try:
+        from astrbot.core.provider.sources.openai_source import (
+            ProviderOpenAIOfficial as _Provider,
+        )
+        fn = getattr(_Provider, "_finally_convert_payload", None)
+        if fn is not None and isinstance(getattr(fn, "_ccn_switch_markers", None), dict):
+            return fn._ccn_switch_markers      # type: ignore[attr-defined]
+    except Exception:
+        pass
+    shared = getattr(sys, "_ccn_switch_markers_store", None)
+    if not isinstance(shared, dict):
+        shared = {}
+        setattr(sys, "_ccn_switch_markers_store", shared)
+    return shared
+
+
+def register_pre_switch_marker(notice_key: str,
+                               anchor_sigs: list[str] | tuple[str, ...],
+                               prefix: str,
+                               *, ttl: float = 300.0) -> None:
+    """登记发送侧“切换前历史只记事不沿用口吻”的分界标记（不动 DB）。"""
+    import time
+    key = str(notice_key or "").strip()
+    sigs = [str(s) for s in (anchor_sigs or ()) if s]
+    pref = str(prefix or "").strip()
+    if not key or not sigs or not pref:
+        return
+    store = _switch_marker_store()
+    now = time.time()
+    for k in [k for k, v in list(store.items()) if float(v.get("exp") or 0) <= now]:
+        store.pop(k, None)
+    while len(store) >= 64:
+        oldest = min(store.items(), key=lambda kv: float(kv[1].get("exp") or 0))[0]
+        store.pop(oldest, None)
+    store[key] = {
+        "anchor_sigs": sigs,
+        "prefix": pref,
+        "exp": now + max(10.0, float(ttl or 300.0)),
+    }
+
+
+def _prepend_prefix_to_content(content: Any, prefix: str) -> tuple[Any, bool]:
+    """在发送深拷贝的 content 开头加上分界标记（幂等）。"""
+    if isinstance(content, str):
+        if not content.strip() or content.lstrip().startswith(prefix) or content.lstrip().startswith("[切换前"):
+            return content, False
+        return f"{prefix}\n{content}", True
+    if isinstance(content, list):
+        plain = _plain_text(content)
+        if not plain.strip() or plain.lstrip().startswith(prefix) or plain.lstrip().startswith("[切换前"):
+            return content, False
+        out: list = []
+        done = False
+        for part in content:
+            if not done and isinstance(part, dict) and str(part.get("type")) == "text":
+                t = part.get("text")
+                if isinstance(t, str) and t.strip():
+                    np = dict(part)
+                    np["text"] = f"{prefix}\n{t}"
+                    out.append(np)
+                    done = True
+                    continue
+            elif not done and isinstance(part, str) and part.strip():
+                out.append(f"{prefix}\n{part}")
+                done = True
+                continue
+            out.append(part)
+        return out, done
+    return content, False
+
+
+def _find_anchor_end(messages: list, anchor_sigs: list[str], end_excl: int) -> int:
+    """在 `messages[1:end_excl]` 中从后往前找 `anchor_sigs` 匹配的结尾下标。"""
+    if not anchor_sigs or end_excl <= 1:
+        return -1
+    if len(anchor_sigs) >= 2:
+        n = len(anchor_sigs)
+        for i in range(end_excl - 1, n - 1, -1):
+            window = [_msg_sig(messages[j]) for j in range(i - n + 1, i + 1)]
+            if window == anchor_sigs:
+                return i
+    # 滚动窗口裁掉了更早那条时，退化为匹配最末一条切换前指纹
+    last_sig = anchor_sigs[-1]
+    for i in range(end_excl - 1, 0, -1):
+        if _msg_sig(messages[i]) == last_sig:
+            return i
+    return -1
+
+
+def mark_pre_switch_payload_messages(payloads: dict,
+                                     markers: dict[str, dict] | None = None) -> int:
+    """仅在发出前深拷贝的 `payloads['messages']` 里给切换前助手台词加边界前缀。"""
+    if not isinstance(payloads, dict):
+        return 0
+    messages = payloads.get("messages")
+    if not isinstance(messages, list) or len(messages) < 3:
+        return 0
+    store = markers if markers is not None else _switch_marker_store()
+    if not store:
+        return 0
+
+    last_user_idx = -1
+    for i in range(len(messages) - 1, -1, -1):
+        m = messages[i]
+        if isinstance(m, dict) and m.get("role") == "user":
+            last_user_idx = i
+            break
+    if last_user_idx <= 1:
+        return 0
+
+    last_user_text = _plain_text(messages[last_user_idx].get("content"))
+    if not last_user_text:
+        return 0
+
+    import time
+    now = time.time()
+    matched = None
+    for k, rec in list(store.items()):
+        if float(rec.get("exp") or now + 1) <= now:
+            continue
+        if k in last_user_text:
+            matched = rec
+            break
+    if not matched:
+        return 0
+
+    anchor_idx = _find_anchor_end(
+        messages, matched.get("anchor_sigs") or [], last_user_idx)
+    if anchor_idx < 1:
+        return 0
+
+    pref = str(matched.get("prefix") or "").strip()
+    if not pref:
+        return 0
+
+    marked = 0
+    for i in range(1, anchor_idx + 1):
+        m = messages[i]
+        if not isinstance(m, dict) or m.get("role") != "assistant":
+            continue
+        new_c, changed = _prepend_prefix_to_content(m.get("content"), pref)
+        if changed:
+            m["content"] = new_c
+            marked += 1
+    return marked
 
 
 def set_send_side_strip_enabled(flag: bool) -> None:
@@ -690,24 +995,32 @@ def blank_payload_reasoning(payloads: dict) -> int:
     for message in payloads.get("messages") or []:
         if not isinstance(message, dict) or message.get("role") != "assistant":
             continue
+        for k in ("reasoning_content", "reasoning"):
+            rv = message.get(k)
+            if isinstance(rv, str) and rv:
+                removed += len(rv)
+                message[k] = ""
         content = message.get("content")
         if not isinstance(content, list):
             continue
         for part in content:
             if _part_type(part) not in types:
                 continue
-            body = part.get("think")
-            if isinstance(body, str) and body:
-                removed += len(body)
-                part["think"] = ""
+            for rk in ("think", "thinking", "reasoning"):
+                body = part.get(rk)
+                if isinstance(body, str) and body:
+                    removed += len(body)
+                    part[rk] = ""
     return removed
 
 
 def install_send_side_strip() -> bool:
-    """给 openai 兼容 provider 的 payload 收尾装一层「只发签名、不发正文」。
+    """给 openai 兼容 provider 的 payload 收尾装一层发送侧清理钩子。
 
-    钩子装在 `ProviderOpenAIOfficial._finally_convert_payload` 上，先清空
-    think 正文、再走框架原逻辑，所以下游看到的 `reasoning_content` 是空串。
+    钩子装在 `ProviderOpenAIOfficial._finally_convert_payload` 上：
+      1) 先按开关清空 think 正文（只发签名、不发思考文本）；
+      2) 按开关标记切换前历史的分界前缀；
+      3) 再走框架原逻辑。
     `ProviderXAI` / `ProviderGroq` 等子类只做 `super()` 调用，同样会被覆盖。
 
     Returns:
@@ -715,11 +1028,11 @@ def install_send_side_strip() -> bool:
         调用方自行决定是否退回请求侧剥离。
 
     Note:
-        幂等：重复调用只会命中外层缓存，不会套第二层。
+        幂等：同版本或更高版本钩子已装时直接命中缓存；若热重载升级了
+        `_SEND_SIDE_HOOK_VERSION`，会先剥开旧包装拿回底层 `_ccn_orig` 再重装，
+        绝不套双层，并保留既有运行状态。
     """
     global _SEND_SIDE_STRIP_INSTALLED
-    if _SEND_SIDE_STRIP_INSTALLED:
-        return True
     try:
         from astrbot.core.provider.sources.openai_source import (
             ProviderOpenAIOfficial,
@@ -729,9 +1042,18 @@ def install_send_side_strip() -> bool:
     orig = getattr(ProviderOpenAIOfficial, "_finally_convert_payload", None)
     if orig is None:
         return False
-    if getattr(orig, "_ccn_send_side_strip", False):
+    already_wrapped = bool(getattr(orig, "_ccn_send_side_strip", False))
+    cur_ver = int(getattr(orig, "_ccn_hook_version", 1) or 1) if already_wrapped else 0
+    if already_wrapped and cur_ver >= _SEND_SIDE_HOOK_VERSION:
         _SEND_SIDE_STRIP_INSTALLED = True
         return True
+
+    prev_enabled = (
+        bool(getattr(orig, "_ccn_enabled", SEND_SIDE_STRIP_ENABLED))
+        if already_wrapped else bool(SEND_SIDE_STRIP_ENABLED)
+    )
+    prev_markers = getattr(orig, "_ccn_switch_markers", None) if already_wrapped else None
+    orig = getattr(orig, "_ccn_orig", orig)
 
     def _finally_convert_payload(self, payloads: dict) -> None:
         try:
@@ -740,10 +1062,24 @@ def install_send_side_strip() -> bool:
                 blank_payload_reasoning(payloads)
         except Exception:      # 剥离失败绝不能让整轮请求挂掉
             pass
+        try:
+            mark_pre_switch_payload_messages(
+                payloads,
+                getattr(_finally_convert_payload, "_ccn_switch_markers", None),
+            )
+        except Exception:
+            pass
         return orig(self, payloads)
 
     _finally_convert_payload._ccn_send_side_strip = True  # type: ignore[attr-defined]
-    _finally_convert_payload._ccn_enabled = bool(SEND_SIDE_STRIP_ENABLED)  # type: ignore[attr-defined]
+    _finally_convert_payload._ccn_hook_version = _SEND_SIDE_HOOK_VERSION  # type: ignore[attr-defined]
+    _finally_convert_payload._ccn_enabled = prev_enabled  # type: ignore[attr-defined]
+    import sys as _sys
+    _shared = prev_markers if isinstance(prev_markers, dict) else getattr(_sys, "_ccn_switch_markers_store", None)
+    if not isinstance(_shared, dict):
+        _shared = _LOCAL_SWITCH_MARKERS
+        setattr(_sys, "_ccn_switch_markers_store", _shared)
+    _finally_convert_payload._ccn_switch_markers = _shared  # type: ignore[attr-defined]
     # 记下最底层的原函数：排障 / 测试要能把类属性还原回去
     _finally_convert_payload._ccn_orig = getattr(  # type: ignore[attr-defined]
         orig, "_ccn_orig", orig)

@@ -31,6 +31,7 @@ import inspect
 import json
 import re
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -39,12 +40,84 @@ from ..graph import GraphExtractor, GraphRetriever, GraphStore, extract_into
 from ..paths import MEMORY_DIR, inst_memory_dir
 from .embedder import Embedder
 from .hygiene import scrub_refusal_claims
+from .nsfw import (NSFW_TAG, apply_nsfw_flag, is_nsfw_atom,
+                   resolve_consolidated_nsfw, sync_graph_nsfw)
 from .retrieval import DualRouteRetriever, RouteHit, asks_about_past
 from .store import MemoryStore, cosine
 from .summarizer import MemorySummarizer, clean_chat_markers
 
 _DEGRADED_SPEAKER_RE = re.compile(
     r"^(★[^：\n]{1,20}☆|bot|Bot|BOT|[^\s：:]{1,12})\s*[：:]")
+
+_MEM_SUMMARY_SPLIT_RE = re.compile(r"[。.]\s*Summary\s*:\s*", re.IGNORECASE)
+_MEM_LEAD_TAG_RE = re.compile(r"^(?:Fact|Summary|Topic|Participant)\s*:\s*", re.IGNORECASE)
+_MEM_BARE_HEAD_RE = re.compile(
+    r"^(?:Participant|Topic)\s*:|^Participant\s+.+\s+co-occurs\s+with\s+",
+    re.IGNORECASE,
+)
+_MEM_EDGE_FACT_RE = re.compile(
+    r"^(?:Topic\s+.+?\s+describes\s+fact|Participant\s+.+?\s+is\s+linked\s+to\s+fact)\s+(.+)$",
+    re.IGNORECASE,
+)
+
+
+def _format_memory_age(created_ts: float, now: float | None = None) -> str:
+    """将记忆写入时间格式化为明确的时间锚点，防旧事串台成「刚刚发生」。"""
+    try:
+        ts = float(created_ts or 0.0)
+    except (TypeError, ValueError):
+        ts = 0.0
+    if ts <= 0:
+        return "[过往记录]"
+    cur = time.time() if now is None else float(now)
+    delta = max(0.0, cur - ts)
+    if delta < 6 * 3600:
+        return "[今天稍早 往事]"
+    dt = datetime.fromtimestamp(ts)
+    cur_dt = datetime.fromtimestamp(cur)
+    days_diff = (cur_dt.date() - dt.date()).days
+    if days_diff <= 0:
+        return "[今天早些时候 往事]"
+    if days_diff == 1:
+        return f"[昨天 {dt:%m-%d} 往事]"
+    if days_diff <= 30:
+        return f"[{days_diff}天前 {dt:%m-%d} 往事]"
+    return f"[{dt:%Y-%m-%d} 往事]"
+
+
+def _format_memory_for_prompt(
+    text: str,
+    *,
+    created_ts: float = 0.0,
+    now: float | None = None,
+    max_chars: int = 160,
+) -> str:
+    """提纯记忆条目的核心事实并前置时间锚点（省动态 token 且避免第一人称回忆串台）。"""
+    s = str(text or "").strip()
+    if not s:
+        return ""
+    m = _MEM_SUMMARY_SPLIT_RE.search(s)
+    if m:
+        head = s[:m.start()].strip()
+        tail = s[m.end():].strip()
+        if head and _MEM_BARE_HEAD_RE.match(head) and tail:
+            if head.lower().startswith("topic:"):
+                label = head.split(":", 1)[1].strip()
+                s = f"{label}：{tail}" if (label and label not in tail) else tail
+            else:
+                s = tail
+        elif head:
+            em = _MEM_EDGE_FACT_RE.match(head)
+            s = em.group(1).strip() if em else head
+    s = _MEM_LEAD_TAG_RE.sub("", s).strip()
+    if "\n- " in s:
+        _first_para = s.split("\n- ", 1)[0].strip()
+        if len(_first_para) >= 20:
+            s = _first_para
+    if max_chars > 0 and len(s) > max_chars:
+        s = s[:max_chars].rstrip()
+    age = _format_memory_age(created_ts, now=now)
+    return f"{age} {s}" if s else age
 
 
 def is_degraded_atom(atom_or_meta: Any) -> bool:
@@ -220,7 +293,9 @@ class MemoryService:
                   *, persona: str = "", uid: str = "",
                   user_name: str = "", tier: str = "",
                   personas: list[str] | None = None,
-                  speaker_reply: str = "") -> int:
+                  speaker_reply: str = "",
+                  source_umo: str = "",
+                  nsfw: bool = False) -> int:
         """把一轮对话记进待固化缓冲，返回缓冲轮数。
 
         **不落向量、不建图** —— 固化时才做，避免为闲聊里的每句话付费。
@@ -260,6 +335,11 @@ class MemoryService:
             _sr, _ = scrub_refusal_claims(speaker_reply)
             if _sr.strip():
                 entry["speaker_reply"] = _sr.strip()[:1200]
+        src_umo = str(source_umo or "").strip()
+        if src_umo:
+            entry["umo"] = src_umo
+        if nsfw:
+            entry["nsfw"] = True
         buf.append(entry)
         self.stats_counters["turns"] += 1
         self._pending_dirty = True
@@ -275,16 +355,25 @@ class MemoryService:
             return persona in ps
         return str(turn.get("persona") or "") == persona
 
-    def pending_size(self, key: str, persona: str = "") -> int:
-        """某个记忆键里待固化的条数；传 persona 时只数该人格的缓冲。"""
+    @staticmethod
+    def _turn_matches_session(turn: dict, source_umo: str) -> bool:
+        if not source_umo:
+            return True
+        return str(turn.get("umo") or "") == source_umo
+
+    def pending_size(self, key: str, persona: str = "",
+                     source_umo: str = "") -> int:
+        """某个记忆键里待固化的条数；传 persona / source_umo 时只数对应缓冲。"""
         n = 0
         for t in self._pending.get(key, []):
-            if self._turn_matches_persona(t, persona):
+            if (self._turn_matches_persona(t, persona)
+                    and self._turn_matches_session(t, source_umo)):
                 n += 1
         return n
 
-    def should_consolidate(self, key: str, persona: str = "") -> bool:
-        n = self.pending_size(key, persona)
+    def should_consolidate(self, key: str, persona: str = "",
+                           source_umo: str = "") -> bool:
+        n = self.pending_size(key, persona, source_umo=source_umo)
         if n <= 0:
             return False
         turns = max(1, self._int_cfg("memory_consolidate_turns", 10))
@@ -404,7 +493,8 @@ class MemoryService:
 
     async def consolidate(self, key: str, *, session_id: str = "",
                           persona_id: str = "",
-                          umo: str = "", persona_desc: str = "",
+                          umo: str = "", source_umo: str = "",
+                          persona_desc: str = "",
                           self_name: str = "", tier_role: str = "",
                           tier1_uids: Any = None) -> dict | None:
         """把缓冲里的一窗对话固化成一条记忆 + 一拍图谱。
@@ -418,8 +508,8 @@ class MemoryService:
         all_turns = self._pending.get(key) or []
         if not all_turns:
             return None
-        # 缓冲按人格隔离固化：只固化当前 persona 参与的 turns。
-        # 只有缓冲里确实带 persona / personas 时才严格隔离；全是旧格式时不过滤。
+        # 缓冲按人格与来源会话隔离固化：只固化当前 persona 与当前会话的 turns。
+        # 只有缓冲里确实带 persona / personas 或 umo 时才严格隔离；全是旧格式时不过滤。
         has_tag = any(
             bool(str(t.get("persona") or "")) or bool(t.get("personas"))
             for t in all_turns
@@ -429,6 +519,10 @@ class MemoryService:
                      if self._turn_matches_persona(t, persona_id)]
         else:
             turns = list(all_turns)
+        target_umo = str(source_umo or umo or "").strip()
+        has_umo = any(bool(str(t.get("umo") or "")) for t in all_turns)
+        if target_umo and has_umo:
+            turns = [t for t in turns if str(t.get("umo") or "") == target_umo]
         if not turns:
             return None
         if not self.available:
@@ -476,6 +570,7 @@ class MemoryService:
             kind = str(result.get("kind") or "document").strip().lower()
             if kind not in ("document", "dialog", "fact", "preference"):
                 kind = "document"
+            is_nsfw = resolve_consolidated_nsfw(result, turns, degraded=degraded)
             meta: dict[str, Any] = {
                 "uids": _uids,
                 "summary": summary,
@@ -486,6 +581,7 @@ class MemoryService:
                 "kind": kind,
                 "importance": float(result.get("importance", 0.4) or 0.4),
                 "session_id": session_id or key,
+                "source_umo": target_umo or key,
                 "persona_id": persona_id,
                 "create_time": time.time(),
                 "last_access_time": time.time(),
@@ -493,6 +589,7 @@ class MemoryService:
                 "turns": len(turns),
                 "source_window": [t.get("ts") for t in turns],
                 "degraded": degraded,
+                "nsfw": is_nsfw,
             }
             if degraded:
                 cap = self._int_cfg("memory_summary_max_chars", 4000)
@@ -509,7 +606,9 @@ class MemoryService:
                 return None
             atom = self.store.add(key, doc_text, vec, persona=persona_id,
                                   uid="", kind=kind,
-                                  importance=meta["importance"], metadata=meta)
+                                  importance=meta["importance"],
+                                  tags=([NSFW_TAG] if is_nsfw else []),
+                                  metadata=meta)
             if atom is None:
                 self._consume_pending(key, turns, persona_id)
                 return None
@@ -547,14 +646,16 @@ class MemoryService:
             self.stats_counters["consolidated"] += 1
             return {"memory_id": memory_id, "summary": summary,
                     "topics": meta["topics"], "facts": len(facts),
-                    "degraded": bool(result.get("degraded"))}
+                    "degraded": bool(result.get("degraded")),
+                    "nsfw": is_nsfw}
         except Exception as e:
             self.stats_counters["last_error"] = repr(e)
             return None
 
     async def remember(self, key: str, text: str, *, kind: str = "fact",
                        importance: float = 1.0, persona_id: str = "",
-                       uid: str = "", user_name: str = "") -> dict:
+                       uid: str = "", user_name: str = "",
+                       nsfw: bool = False) -> dict:
         """把一句话**立刻**写进长期记忆（importance 拉满）。
 
         与 `note_turn` 的分工：`note_turn` 只是攒缓冲、等攒够一轮才走 LLM 固化，
@@ -595,10 +696,12 @@ class MemoryService:
             "last_access_time": time.time(),
             "canonical_summary": text,
             "manual": True,
+            "nsfw": bool(nsfw),
         }
         before = len(self.store.load(key))
         atom = self.store.add(key, text, vec, persona=persona_id, uid=uid,
                               kind=kind, importance=float(importance),
+                              tags=([NSFW_TAG] if nsfw else []),
                               metadata=meta)
         if atom is None:
             # 整条都是拒答声明 → 不写（见 MemoryStore.add 的文档）
@@ -783,7 +886,10 @@ class MemoryService:
     async def recall_texts(self, key: str, query: str, *, persona: str = "",
                            uid: str = "", top_k: int | None = None,
                            persona_labels: dict | None = None,
-                           policy: int | None = None) -> list[str]:
+                           policy: int | None = None,
+                           include_nsfw: bool = True,
+                           min_score_override: float | None = None,
+                           max_chars_override: int | None = None) -> list[str]:
         """双路召回，返回可直接注入的文本行。
 
         `persona_labels`：pid → 显示名。当命中的记忆**不是当前人格**写的时，
@@ -804,7 +910,8 @@ class MemoryService:
             return []
         self.stats_counters["recalls"] += 1
         half_life = float(self._cfg("memory_decay_days", 30.0) or 30.0)
-        min_score = float(self._cfg("memory_min_score", 0.35) or 0.35)
+        min_score = (float(min_score_override) if min_score_override is not None
+                     else float(self._cfg("memory_min_score", 0.35) or 0.35))
         # 分类差异化衰减 + 取代降权。取代降权只在**问当前状态**时生效：
         # 用户问「他以前住哪」的时候，被取代的旧记忆恰恰是正确答案。
         kind_decay = bool(self._cfg("memory_kind_decay", True))
@@ -824,8 +931,10 @@ class MemoryService:
                         if policy == PERSONA_POLICY_PREFER else 1.0)
         prefer = persona if policy >= PERSONA_POLICY_PREFER else ""
 
-        # 融合后的 FusedHit 不带来源信息，这里按融合 key 记下「来源人格」
+        # 融合后的 FusedHit 不带来源信息，这里按融合 key 记下「来源人格」与写入时间
         src_map: dict[str, str] = {}
+        ts_map: dict[str, float] = {}
+        exclude_nsfw = not bool(include_nsfw)
 
         # 文档路
         doc_hits: list[RouteHit] = []
@@ -846,7 +955,8 @@ class MemoryService:
                                      other_factor=other_factor,
                                      strict_persona=strict,
                                      kind_decay=kind_decay,
-                                     superseded_factor=superseded_factor)
+                                     superseded_factor=superseded_factor,
+                                     exclude_nsfw=exclude_nsfw)
             for atom, score in hits:
                 # key 用 `source_memory_id`（与图谱条目的 doc_id 同源）：
                 # 原来文档路用 atom.id、图谱路用 "g:<sha1>"，两个 key 空间
@@ -859,6 +969,8 @@ class MemoryService:
                                          metadata=dict(atom.metadata or {})))
                 if atom.persona:
                     src_map[kk] = atom.persona
+                if getattr(atom, "ts", 0):
+                    ts_map[kk] = float(atom.ts)
 
         # 图谱路
         graph_hits: list[RouteHit] = []
@@ -867,7 +979,8 @@ class MemoryService:
                 gh = await self.graph_retriever.search(
                     query, max(k * 2, k), session_id=key or None,
                     persona_id=None, prefer_persona=prefer or None,
-                    other_factor=other_factor, strict_persona=strict)
+                    other_factor=other_factor, strict_persona=strict,
+                    exclude_nsfw=exclude_nsfw)
                 for r in gh:
                     kk = str(r.doc_id or f"g:{r.entry_key}")
                     graph_hits.append(RouteHit(
@@ -878,6 +991,9 @@ class MemoryService:
                     _p = str((r.metadata or {}).get("persona_id") or "")
                     if _p:
                         src_map[kk] = _p
+                    _ts = float(getattr(r, "created_ts", 0) or (r.metadata or {}).get("create_time") or 0)
+                    if _ts and kk not in ts_map:
+                        ts_map[kk] = _ts
             except Exception as e:
                 self.stats_counters["last_error"] = repr(e)
 
@@ -885,8 +1001,9 @@ class MemoryService:
                                diversify=bool(self._cfg("memory_mmr", True)))
         if fused:
             self.store.save(key)
-        # 图谱条目自带 Summary，正文较长；截断以免挤爆上下文
-        cap = self._int_cfg("memory_inject_max_chars", 300)
+        # 图谱条目自带 Summary，正文较长；只抽核心事实 + 时间锚点并收紧预算
+        cap = (int(max_chars_override) if max_chars_override is not None
+               else self._int_cfg("memory_inject_max_chars", 160))
         out = []
         for h in fused:
             t = (h.content or "").strip()
@@ -902,7 +1019,10 @@ class MemoryService:
             t = t.strip()
             if not t:
                 continue
-            t = t[:cap] if cap > 0 else t
+            t = _format_memory_for_prompt(
+                t, created_ts=ts_map.get(h.key, 0.0), max_chars=cap)
+            if not t:
+                continue
             # 来源标注：跨人格共享防扮演混乱 —— 他人人格的记忆标名字，
             # 无 persona 的历史数据（迁移/旧格式）标"来源不明"，自己的不标
             src = src_map.get(h.key, "")
@@ -914,6 +1034,43 @@ class MemoryService:
                     t = f"[旧记录，来源人格不明，仅供参考] {t}"
             out.append(t)
         return out
+
+    def _effective_policy(self, policy: int | None) -> int:
+        if policy is not None:
+            return int(policy)
+        try:
+            return int(self._cfg("memory_persona_policy",
+                                 PERSONA_POLICY_OFF) or 0)
+        except (TypeError, ValueError):
+            return PERSONA_POLICY_OFF
+
+    def build_digest(self, key: str, *, persona: str = "", uid: str = "",
+                     policy: int | None = None,
+                     include_nsfw: bool = True) -> str:
+        """生成 0-LLM / 0-embedding 记忆库目录线索（薄索引 Push）。"""
+        if not self.enabled or not key:
+            return ""
+        from ..agent_pull import build_memory_digest
+        eff_policy = self._effective_policy(policy)
+        atoms = self.store.load(key)
+        return build_memory_digest(
+            atoms, persona=persona, uid=uid,
+            policy=eff_policy, include_nsfw=include_nsfw)
+
+    def explore_graph(self, key: str, entity: str, *, persona: str = "",
+                      policy: int | None = None, include_nsfw: bool = True,
+                      hops: int = 1, limit: int = 10) -> dict:
+        """按实体探索图谱关系与证据片段（严格继承 NSFW 与会话隔离）。"""
+        if not self.enabled:
+            return {"success": False, "error": "disabled",
+                    "message": "长期记忆未开启。"}
+        from ..graph.explore import explore_memory_graph
+        eff_policy = self._effective_policy(policy)
+        return explore_memory_graph(
+            self.graph, entity,
+            session_id=key or "", persona=persona,
+            policy=eff_policy, include_nsfw=include_nsfw,
+            hops=hops, limit=limit)
 
     # ------------------------------------------------------------ 遗忘
     def forget(self, key: str) -> dict:
@@ -1109,6 +1266,7 @@ class MemoryService:
         if kind not in ("document", "dialog", "fact", "preference"):
             kind = "document"
         imp = float(result.get("importance", 0.4) or 0.4)
+        is_nsfw = resolve_consolidated_nsfw(result, [], degraded=False)
 
         atom.text = doc_text
         atom.vec = to_f32(vec)
@@ -1124,6 +1282,7 @@ class MemoryService:
         md.pop("degraded_source", None)
         md["refixed_at"] = time.time()
         atom.metadata = md
+        apply_nsfw_flag(atom, is_nsfw)
         self.store.touch(key, atom)
         self.store.save(key)
 
@@ -1138,19 +1297,55 @@ class MemoryService:
                     pass
         return {"id": atom.id, "text": atom.text, "kind": kind,
                 "topics": md["topics"], "facts": len(facts),
-                "graph_dropped": dropped}
+                "graph_dropped": dropped, "nsfw": is_nsfw}
 
-    def drop_pending(self, key: str) -> int:
+    def set_atom_nsfw(self, key: str, atom_id: str, nsfw: bool) -> dict:
+        """切换单条记忆的 NSFW 标记，并同步更新图谱里的同源条目。"""
+        atom = None
+        for a in self.store.load(key):
+            if a.id == atom_id:
+                atom = a
+                break
+        if atom is None:
+            return {"error": "not_found"}
+        flag = apply_nsfw_flag(atom, bool(nsfw))
+        self.store.touch(key, atom)
+        self.store.save(key)
+        mid = (atom.metadata or {}).get("source_memory_id")
+        g_updated = 0
+        if mid:
+            try:
+                g_updated = sync_graph_nsfw(self.graph, int(mid), flag)
+            except Exception as e:
+                self.stats_counters["last_error"] = repr(e)
+        return {"id": atom.id, "nsfw": flag, "graph_updated": g_updated}
+
+    def drop_pending(self, key: str, source_umo: str = "") -> int:
         """丢弃某记忆键里**尚未固化**的轮次（供 /reset 清上下文）。
 
+        传 `source_umo` 时只清该来源会话的缓冲，不误删同组其他会话的未固化对话；
         不清的话，reset 前攒下的对话会在下一次固化时被写成记忆 ——
         用户会看到"reset 了却还被记得"。返回丢弃的轮数。
         """
-        turns = self._pending.pop(key, None) or []
-        if turns:
+        if not source_umo:
+            turns = self._pending.pop(key, None) or []
+            if turns:
+                self._pending_dirty = True
+                self._save_pending()
+            return len(turns)
+        turns = self._pending.get(key) or []
+        if not turns:
+            return 0
+        kept = [t for t in turns if str(t.get("umo") or "") != source_umo]
+        dropped = len(turns) - len(kept)
+        if dropped > 0:
+            if kept:
+                self._pending[key] = kept
+            else:
+                self._pending.pop(key, None)
             self._pending_dirty = True
             self._save_pending()
-        return len(turns)
+        return dropped
 
     # ------------------------------------------------------------ 统计
     def stats(self) -> dict:

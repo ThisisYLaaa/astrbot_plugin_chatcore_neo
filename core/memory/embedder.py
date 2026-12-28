@@ -142,6 +142,7 @@ class Embedder:
         # 所以测试必须显式传 db_path（见 tests/test_providers.py 的说明）。
         self.db_path = Path(db_path) if db_path else (
             ROOT / "memory" / "memory.db")
+        self.cache_namespace = ''
         self._provider: Any = None
         self._cache: dict[str, array] = {}
         self._loaded = False
@@ -260,7 +261,7 @@ class Embedder:
         text = (text or "").strip()
         if not text:
             return []
-        key = self.key_of(text)
+        key = self.key_of(self.cache_namespace + text)
         self._ensure_cache()
         hit = self._cache.get(key)
         if hit:
@@ -297,7 +298,7 @@ class Embedder:
         text = (text or "").strip()
         if not text:
             return []
-        key = self.key_of(text)
+        key = self.key_of(self.cache_namespace + text)
         self._ensure_cache()
         hit = self._cache.get(key)
         if hit:

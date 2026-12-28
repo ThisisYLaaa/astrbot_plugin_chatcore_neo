@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import re
 import shutil
@@ -24,9 +25,18 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .qq_profile import find_avatar, inspect_image, list_avatars, needs_normalization
 from .state.store import safe_segment
 from .proactive import DEFAULT_SETTINGS, load_settings, save_settings
 from .proactive import parse_quiet_hours as _parse_quiet
+from .webadmin_interject import (
+    build_interject,
+    clear_interject_override,
+    interject_feature_rows,
+    reset_interject,
+    set_interject_defaults,
+    set_interject_override,
+)
 
 API_PREFIX = "/astrbot_plugin_chatcore_neo"
 
@@ -115,7 +125,7 @@ def build_instances(plugin: Any) -> dict:
                 use_preset=bool(plugin.config.get("instance_new_preset", True)))
         except Exception:
             pass
-    # 只列 AstrBot 里还存在的实例：用户删掉的平台实例（如已删除的 Sui）
+    # 只列 AstrBot 里还存在的实例：用户删掉的平台实例（如已删除的 BotB）
     # 若继续出现在这里，配置页下拉会指向一个已经不存在的实例。
     live = set(store.live_ids())
     loaded = [i for i in store.loaded_ids() if i in live]
@@ -125,12 +135,17 @@ def build_instances(plugin: Any) -> dict:
         m["grants"] = pool.grants(i)
         m["memory"] = _mem_stats(plugin, i)
         m["privilege_uid"] = str(plugin._cfg("privilege_uid", "", inst=i) or "")
+        pid = str(plugin._cfg("persona_current", "", inst=i) or "").strip()
+        pdoc = plugin.personas.resolve(pid) if pid else None
+        m["persona_current"] = pdoc.id if pdoc is not None else pid
+        m["persona_name"] = pdoc.display_name if pdoc is not None else pid
         rows.append(m)
     for meta in store.discover():
         if meta["id"] in loaded:
             continue
         rows.append({**store.meta(meta["id"]), "grants": [],
-                     "memory": {}, "privilege_uid": ""})
+                     "memory": {}, "privilege_uid": "",
+                     "persona_current": "", "persona_name": ""})
     rows.sort(key=lambda r: (not r.get("enabled", True), r["id"]))
     return {"instances": rows, "default": plugin._default_inst}
 
@@ -173,7 +188,7 @@ def build_orphans(plugin: Any) -> dict:
 
 
 def _purge_prefix_maps(plugin: Any, inst: str) -> int:
-    """从共享映射里删掉该实例的所有键（`Sui:xxx`），返回删除条数。"""
+    """从共享映射里删掉该实例的所有键（`BotB:xxx`），返回删除条数。"""
     prefix = inst + ":"
     removed = 0
     maps = []
@@ -182,7 +197,9 @@ def _purge_prefix_maps(plugin: Any, inst: str) -> int:
                 getattr(plugin, "_session_convs", None),
                 getattr(getattr(plugin, "state", None), "session_convs", None),
                 getattr(getattr(plugin, "state", None), "inject_overrides", None),
-                getattr(plugin, "_session_params", None)):
+                getattr(plugin, "_session_params", None),
+                getattr(plugin, "_session_yandere", None),
+                getattr(plugin, "_yandere_transitions", None)):
         if obj is not None and hasattr(obj, "items") and hasattr(obj, "pop"):
             if all(obj is not m for m in maps):
                 maps.append(obj)
@@ -353,25 +370,54 @@ def persona_pool_bulk(plugin: Any, inst: str, pids: Any) -> dict:
     return persona_pool_matrix(plugin)
 
 
-def persona_pool_default(plugin: Any, inst: str, pid: str) -> dict:
+def set_instance_persona(plugin: Any, inst: str, pid: str, *,
+                         clear_session_overrides: bool = False) -> dict:
+    """以实例为单位切换默认人格（更新 instance config + 可选清理单会话覆写）。"""
     inst = _check_inst(plugin, inst)
-    pid = str(pid or "").strip()
-    if pid and not plugin._persona_pool.is_available(inst, pid):
-        raise ValueError("该人格尚未授权给此实例")
+    raw = str(pid or "").strip()
+    doc = None
+    if raw:
+        doc = plugin.personas.resolve(raw)
+        if doc is None:
+            raise ValueError(f"未知人格：{raw}")
+        if not plugin._persona_pool.is_available(inst, doc.id):
+            raise ValueError("该人格尚未授权给此实例")
+        target_id = doc.id
+    else:
+        target_id = ""
     cfg = plugin.cfg_of(inst)
-    cfg["persona_current"] = pid
+    cfg["persona_current"] = target_id
     try:
         cfg.save_config()
     except Exception as e:
         raise ValueError(f"保存失败：{e!r}")
-    return persona_pool_matrix(plugin)
+    if clear_session_overrides:
+        sp_map = getattr(plugin, "_session_persona", None) or getattr(
+            getattr(plugin, "state", None), "session_persona", None)
+        if sp_map is not None and hasattr(sp_map, "as_dict"):
+            prefix = inst + ":"
+            for u in list(sp_map.as_dict()):
+                if str(u).startswith(prefix):
+                    sp_map.pop(u)
+    return {
+        "inst": inst,
+        "persona": target_id,
+        "display_name": doc.display_name if doc is not None else "",
+        **persona_pool_matrix(plugin),
+    }
+
+
+def persona_pool_default(plugin: Any, inst: str, pid: str) -> dict:
+    return set_instance_persona(plugin, inst, pid)
 
 
 def build_personas(plugin: Any) -> dict:
     plugin.personas.sync_if_stale()
     store = getattr(plugin, "persona_voices", None)
+    av_map = list_avatars()
     out = []
     for d in plugin.personas.all():
+        av = av_map.get(d.id.lower())
         out.append({
             "id": d.id, "display_name": d.display_name,
             "display_name_en": d.display_name_en,
@@ -383,6 +429,8 @@ def build_personas(plugin: Any) -> dict:
             "tiers": sorted(d.tiers.keys()),
             # 人格音色（TTS voice_id）。空 = 不发语音（见 core/persona_voices.py）
             "voice": (store.get(d.id) if store is not None else ""),
+            "has_avatar": av is not None,
+            "avatar_file": av.name if av is not None else "",
         })
     return {"personas": out, "current": _current_id(plugin)}
 
@@ -464,6 +512,28 @@ def build_persona(plugin: Any, pid: str) -> dict:
                 except Exception:
                     continue
 
+    av = find_avatar(doc.id)
+    av_info: dict[str, Any] = {}
+    av_data_url = ""
+    if av is not None:
+        av_info = inspect_image(av)
+        need_norm, norm_note = needs_normalization(av_info)
+        av_info["needs_norm"] = need_norm
+        av_info["norm_note"] = norm_note
+        try:
+            raw = av.read_bytes()
+            if len(raw) <= 3 * 1024 * 1024:
+                mime = {
+                    ".png": "image/png",
+                    ".jpg": "image/jpeg",
+                    ".jpeg": "image/jpeg",
+                    ".webp": "image/webp",
+                    ".bmp": "image/bmp",
+                }.get(av.suffix.lower(), "image/jpeg")
+                av_data_url = f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
+        except OSError:
+            pass
+
     return {
         "id": doc.id, "display_name": doc.display_name,
         "display_name_en": doc.display_name_en,
@@ -473,6 +543,10 @@ def build_persona(plugin: Any, pid: str) -> dict:
         "sections": nodes, "files": files,
         "lore_extracted": bool(doc.lore and doc.lore.extracted),
         "effective_inject": _effective_inject(doc),
+        "has_avatar": av is not None,
+        "avatar_file": av.name if av is not None else "",
+        "avatar_info": av_info,
+        "avatar_data_url": av_data_url,
     }
 
 
@@ -506,7 +580,7 @@ def _safe_to_real(plugin: Any) -> dict:
     真实 umo 只有几个地方记着（会话人格表 / 注入覆盖表 的键）。旧实现还
     把 `st.sessions()` 的**目录名**也塞进映射（`out.setdefault(real, real)`），
     等于把 safe 名当成了它自己 —— 于是还原不出来的会话就以 `Banyan_..._
-    149370905` 这种下划线名直接出现在页面上，看起来就是「没规格化的残留」。
+    100000003` 这种下划线名直接出现在页面上，看起来就是「没规格化的残留」。
     现在只接受含 `:` 的真实 umo 作为还原源。
     """
     try:
@@ -546,7 +620,7 @@ _DIR_UMO_RE = re.compile(
     r"^([^_]+)_(" + "|".join(re.escape(t) for t in SPEC_MSG_TYPES) + r")_(.+)$")
 # 私聊形态的历史印象文件名：`实例_FriendMessage_对方QQ`。
 # 旧代码 `uid or umo` 在私聊里（uid 恒为空）把印象写成了**以 umo 命名**的文件，
-# 例如 `Banyan_FriendMessage_179778575.json`。它不是"垃圾用户"，而是
+# 例如 `Banyan_FriendMessage_100000001.json`。它不是"垃圾用户"，而是
 # **那个真人自己**的计数 —— 所以按"私聊会话 = 对方"归到他名下，
 # 既不显示成待清理的残留，也不删任何东西。
 _DIR_PRIV_RE = re.compile(r"^([^_]+)_(FriendMessage|StrangerMessage)_(.+)$")
@@ -557,14 +631,16 @@ def is_spec_umo(umo: str) -> bool:
     return bool(umo and _SPEC_RE.match(str(umo)))
 
 
-def _resolve_umo(plugin: Any, dirname: str) -> tuple[str, bool]:
+def _resolve_umo(plugin: Any, dirname: str,
+                 s2r: dict[str, str] | None = None) -> tuple[str, bool]:
     r"""目录名 → (umo, 是否规格化)。
 
     先查 `_safe_to_real` 的还原表；查不到再按 `实例_类型_id` 反推：
     safe 化只把 `:`/`/`/`\` 换成 `_`，而第二段必须是已知消息类型，
     因此反推是安全的。反推不出来才算真正的残留。
     """
-    s2r = _safe_to_real(plugin)
+    if s2r is None:
+        s2r = _safe_to_real(plugin)
     r = s2r.get(dirname)
     if r and ":" in str(r):
         return str(r), is_spec_umo(str(r))
@@ -578,7 +654,7 @@ def _resolve_umo(plugin: Any, dirname: str) -> tuple[str, bool]:
 def _is_spec_uid(uid: str) -> bool:
     """用户 id 规格化：纯数字（QQ/昵称位 id）或以冒号分隔的平台 id。
 
-    垃圾实例是 `Banyan_FriendMessage_179778575` 这种把 umo safe 化后
+    垃圾实例是 `Banyan_FriendMessage_100000001` 这种把 umo safe 化后
     当 uid 的历史文件 —— 含下划线，会被排除。
     """
     u = str(uid)
@@ -680,7 +756,7 @@ def _impression_index(plugin: Any) -> tuple[dict[str, dict], list[str]]:
       * **规格化 uid**：纯数字 QQ / `平台:类型:id`；
       * **私聊形态的 umo 名**（`实例_FriendMessage_对方QQ`）：这是旧代码把
         私聊印象写成 umo 名留下的，归到**对方 QQ** 名下 —— 那本来就是他自己的
-        数据（老插件留下的 `179778575.json` 是真印象，这两份是同一个人的）。
+        数据（老插件留下的 `100000001.json` 是真印象，这两份是同一个人的）。
 
     收不进去的（例如 `实例_GroupMessage_群号`，群号不是用户）才列成残留候选，
     交给「残留用户」清理 —— 不能因为不进索引就从页面上消失，那样用户
@@ -725,11 +801,16 @@ def _impression_index(plugin: Any) -> tuple[dict[str, dict], list[str]]:
     return idx, junk
 
 
-def build_sessions(plugin: Any, alive: set[str] | None = None) -> dict:
+def build_sessions(plugin: Any, alive: set[str] | None = None, *,
+                   include_users: bool = True) -> dict:
     st = plugin.state
-    names = _user_names(plugin)
+    un_store = getattr(plugin, "_user_names", None)
+    names_view = (un_store.as_dict() if un_store is not None else {}) if not include_users else _user_names(plugin)
+    names = {} if not include_users else names_view
     gnames = _group_names(plugin)
-    imp_idx, imp_junk = _impression_index(plugin)
+    imp_idx, imp_junk = (_impression_index(plugin) if include_users
+                         else ({}, []))
+    s2r = _safe_to_real(plugin)
     sessions = []
     users: dict[str, str] = {}
     labels: dict[str, str] = {}
@@ -740,14 +821,14 @@ def build_sessions(plugin: Any, alive: set[str] | None = None) -> dict:
     except Exception:
         orphan_insts = set()
     for dirname in st.sessions():
-        umo, spec = _resolve_umo(plugin, dirname)
+        umo, spec = _resolve_umo(plugin, dirname, s2r=s2r)
         # 已移除实例的会话直接不展示：它们由「实例清理」卡统一盘点/归档，
         # 否则用户删了实例，会话下拉、记忆组、主动消息里还会冒出来一串。
         if str(umo).split(":", 1)[0] in orphan_insts:
             continue
         personas = st.personas_in(dirname)
         members = {p: st.members_in(dirname, p) for p in personas}
-        lp = session_label_parts(umo, members, names, gnames)
+        lp = session_label_parts(umo, members, names_view, gnames)
         label = lp["label"]
         if not spec:
             # 还原不出来的目录：视为残留，不进会话下拉，单独列给清理。
@@ -772,16 +853,29 @@ def build_sessions(plugin: Any, alive: set[str] | None = None) -> dict:
                          "sid": lp["sid"], "name": lp["name"],
                          "group_name": str(gnames.get(umo, "") or "")})
         labels[umo] = label
-        for uids in members.values():
-            for u in uids:
-                users.setdefault(u, names.get(u, ""))
+        if include_users:
+            for uids in members.values():
+                for u in uids:
+                    users.setdefault(u, names.get(u, ""))
+    if not include_users:
+        return {"sessions": sessions, "stats": st.stats(),
+                "session_persona": st.session_persona.as_dict(),
+                "inject_overrides": st.inject_overrides.as_dict(),
+                "user_names": {},
+                "group_names": gnames,
+                "labels": labels,
+                "users": [],
+                "users_with_impression": [],
+                "stale_sessions": stale_sessions,
+                "stale_users": [],
+                "lite": True}
     # 有过印象的用户也算「已知用户」；昵称表里的一并并入
     for uid in imp_idx:
         users.setdefault(uid, names.get(uid, ""))
     for uid, nm in names.items():
         users.setdefault(uid, nm)
     # 用户同样只留规格化 id（纯数字 QQ / 冒号平台 id）；像
-    # `Banyan_FriendMessage_179778575.json` 这种把 umo 当 uid 的历史文件
+    # `Banyan_FriendMessage_100000001.json` 这种把 umo 当 uid 的历史文件
     # （含下划线）归入残留，不再出现在用户下拉。
     clean_users: list[dict] = []
     stale_users: list[dict] = []
@@ -1131,7 +1225,7 @@ def build_stats(plugin: Any, inst: str = "") -> dict:
         try:
             allg = plugin.groups.all_groups()
             # 跨实例组（2026-11-30）按"主实例是 i 或组里有 i 的成员"归属本实例，
-            # 否则 Cyrene 这边会显示 0 个组，用户以为自己的组没了。
+            # 否则 BotC 这边会显示 0 个组，用户以为自己的组没了。
             def _mine(m: dict) -> bool:
                 if (m.get("instance") or "") in ("", i):
                     return True
@@ -1141,14 +1235,33 @@ def build_stats(plugin: Any, inst: str = "") -> dict:
                    "members": sum(len(m.get("members") or []) for m in mine),
                    "path": str(getattr(plugin.groups, "path", "")),
                    "total_groups": len(allg),
+                   "first_group": next(iter(sorted(allg.keys())), ""),
                    "cross": sum(1 for m in allg.values()
                                 if len(m.get("instances") or []) > 1)}
         except Exception:
             pass
+        sess_cnt = 0
+        try:
+            s2r = _safe_to_real(plugin)
+            orphan_insts = set(plugin._inst_store.orphan_ids())
+            alive_snap = getattr(plugin, "_alive", None)
+            for dirname in plugin.state.sessions():
+                umo, spec = _resolve_umo(plugin, dirname, s2r=s2r)
+                if not spec or str(umo).split(":", 1)[0] in orphan_insts:
+                    continue
+                if alive_snap is not None and safe_segment(umo) not in alive_snap:
+                    continue
+                sess_cnt += 1
+        except Exception:
+            try:
+                sess_cnt = len(plugin.state.sessions())
+            except Exception:
+                sess_cnt = 0
         out = {
             "plugin": dict(plugin._stats),
             "last_error": getattr(plugin, "_last_error", ""),
             "personas": len(plugin.personas),
+            "sessions_count": sess_cnt,
             "worlds": world_mod.stats().__dict__,
             "attention": plugin.attention.stats(),
             "judge": plugin.judge.report(),
@@ -1278,13 +1391,11 @@ def build_features(plugin: Any) -> list[dict]:
         add("长期记忆", _obj_flag(plugin.memory), "enable_memory")
     except Exception:
         add("长期记忆", False, "enable_memory", "（读取失败）")
-    # ② 闸门在配置里的，读与之同源的键
+    # ② 闸门在配置里的，读与之同源的键；插话/意图/判定走分会话 Opt-in
     add("用户印象", _flag(plugin, "enable_impression", True),
         "enable_impression")
-    add("注意力插话", _flag(plugin, "enable_attention", True),
-        "enable_attention")
-    add("不回复判定", _flag(plugin, "enable_no_reply_judge", True),
-        "enable_no_reply_judge")
+    for row in interject_feature_rows(plugin):
+        add(row["name"], row["enabled"], row["gate"], row["detail"])
     add("撤回取消", _flag(plugin, "enable_recall_cancel", True),
         "enable_recall_cancel")
     add("消息分段", _flag(plugin, "enable_segmentation", True),
@@ -1323,7 +1434,7 @@ def build_preview(plugin: Any, persona: str, *, is_private: bool = False,
 
 def build_doctor(plugin: Any) -> dict:
     from .persona import doctor as doctor_mod
-    return doctor_mod.run().to_dict()
+    return doctor_mod.run_cached_dict()
 
 
 def reload_all(plugin: Any) -> dict:
@@ -1363,6 +1474,7 @@ def _mem_key(plugin: Any, umo: str) -> str:
 
 
 def build_memory(plugin: Any, umo: str = "") -> dict:
+    from .memory.nsfw import is_nsfw_atom
     from .memory.service import is_degraded_atom
     key = _mem_key(plugin, umo) if umo else ""
     atoms = []
@@ -1380,11 +1492,18 @@ def build_memory(plugin: Any, umo: str = "") -> dict:
                     "facts": (a.metadata or {}).get("key_facts") or [],
                     "participants": (a.metadata or {}).get("participants") or [],
                     "degraded": is_degraded_atom(a),
+                    "nsfw": is_nsfw_atom(a),
+                    "source_umo": (a.metadata or {}).get("source_umo") or "",
                 })
         except Exception as e:
             return {"error": repr(e)}
         try:
-            pending = plugin.memory.pending_size(key)
+            pending_map = getattr(plugin.memory, "_pending", None) or {}
+            raw_pending = pending_map.get(key) or []
+            if umo and any(t.get("umo") for t in raw_pending if isinstance(t, dict)):
+                pending = plugin.memory.pending_size(key, source_umo=umo)
+            else:
+                pending = plugin.memory.pending_size(key)
         except Exception:
             pending = 0
     atoms.sort(key=lambda x: -(x["ts"] or 0))
@@ -1399,7 +1518,8 @@ def build_memory(plugin: Any, umo: str = "") -> dict:
 
 async def recall_debug(plugin: Any, umo: str, query: str,
                        persona: str = "", top_k: int = 8,
-                       policy: int = 0) -> dict:
+                       policy: int = 0,
+                       include_nsfw: bool = True) -> dict:
     """跑一次真实召回，把**两路各自的命中与融合明细**都摊开。
 
     这是排障"为什么它没想起来"的关键：能看到文档路几分、图谱路几分、
@@ -1416,10 +1536,10 @@ async def recall_debug(plugin: Any, umo: str, query: str,
         return {"error": "记忆不可用（embedding 未就绪或已关闭）",
                 "doc_hits": [], "graph_hits": [], "fused": []}
 
-    from .memory.retrieval import RouteHit
+    from .memory.nsfw import is_nsfw_atom
+    from .memory.retrieval import RouteHit, asks_about_past
     from .memory.service import (PERSONA_OTHER_FACTOR, PERSONA_POLICY_PREFER,
                                  PERSONA_POLICY_STRICT, SUPERSEDED_FACTOR)
-    from .memory.retrieval import asks_about_past
 
     min_score = float(svc._cfg("memory_min_score", 0.35) or 0.35)
     half_life = float(svc._cfg("memory_decay_days", 30.0) or 30.0)
@@ -1434,6 +1554,8 @@ async def recall_debug(plugin: Any, umo: str, query: str,
     prefer = persona if policy >= PERSONA_POLICY_PREFER else ""
     policy_labels = {0: "关闭（共享）", 1: "本命优先（降权）", 2: "严格隔离"}
 
+    exclude_nsfw = not bool(include_nsfw)
+
     doc_hits_raw = []
     qv = await svc.embedder.embed(query)
     if qv:
@@ -1445,7 +1567,8 @@ async def recall_debug(plugin: Any, umo: str, query: str,
                                             other_factor=other_factor,
                                             strict_persona=strict,
                                             kind_decay=kind_decay,
-                                            superseded_factor=sup_factor):
+                                            superseded_factor=sup_factor,
+                                            exclude_nsfw=exclude_nsfw):
             doc_hits_raw.append((atom, score))
     graph_hits_raw = []
     if bool(svc._cfg("enable_graph_retrieval", True)):
@@ -1453,7 +1576,8 @@ async def recall_debug(plugin: Any, umo: str, query: str,
             graph_hits_raw = await svc.graph_retriever.search(
                 query, max(top_k * 2, top_k), session_id=key or None,
                 persona_id=persona or None, prefer_persona=prefer or None,
-                other_factor=other_factor, strict_persona=strict)
+                other_factor=other_factor, strict_persona=strict,
+                exclude_nsfw=exclude_nsfw)
         except Exception:
             graph_hits_raw = []
 
@@ -1477,8 +1601,10 @@ async def recall_debug(plugin: Any, umo: str, query: str,
         "weights": {"document": round(dw, 3), "graph": round(gw, 3)},
         "min_score": min_score,
         "policy": policy, "policy_label": policy_labels.get(policy, str(policy)),
+        "include_nsfw": bool(include_nsfw),
         "doc_hits": [{"id": a.id, "score": round(s, 4),
                       "passed_min_score": s >= min_score,
+                      "nsfw": is_nsfw_atom(a),
                       "text": a.text[:400]} for a, s in doc_hits_raw[:top_k]],
         "graph_hits": [{"key": r.entry_key,
                         "score": round(r.final_score, 4),
@@ -1577,6 +1703,27 @@ async def refix_memory_atoms(plugin: Any, umo: str,
     if len(targets) == 1 and fixed == 0 and errors:
         out["error"] = errors[0]
     return out
+
+
+def set_memory_nsfw(plugin: Any, umo: str, atom_ids: list,
+                    nsfw: bool) -> dict:
+    """批量切换若干条记忆的 NSFW 隔离标签，并同步到图谱条目。"""
+    key = _mem_key(plugin, umo)
+    ids = [str(i).strip() for i in (atom_ids or []) if str(i or "").strip()]
+    if not ids:
+        return {"key": key, "updated": 0, "graph_updated": 0,
+                "nsfw": bool(nsfw), "requested": 0}
+    updated = g_updated = 0
+    for aid in ids:
+        try:
+            r = plugin.memory.set_atom_nsfw(key, aid, bool(nsfw))
+        except Exception:
+            continue
+        if isinstance(r, dict) and not r.get("error"):
+            updated += 1
+            g_updated += int(r.get("graph_updated") or 0)
+    return {"key": key, "updated": updated, "graph_updated": g_updated,
+            "nsfw": bool(nsfw), "requested": len(ids)}
 
 
 # ---------------------------------------------------------------- 图谱
@@ -1881,6 +2028,24 @@ def set_proactive_defaults(plugin: Any, values: dict) -> dict:
     return {"defaults": saved, "applied": applied, **build_proactive(plugin)}
 
 
+def _inst_of_umo(umo: str) -> str:
+    s = str(umo or "")
+    return s.split(":", 1)[0] if ":" in s else ""
+
+
+def _with_inst_scope(plugin: Any, inst: str, fn):
+    use_fn = getattr(plugin, "use_inst", None)
+    end_fn = getattr(plugin, "end_inst", None)
+    if inst and callable(use_fn):
+        tok = use_fn(inst)
+        try:
+            return fn()
+        finally:
+            if callable(end_fn):
+                end_fn(tok)
+    return fn()
+
+
 def set_proactive_override(plugin: Any, umo: str, values: dict) -> dict:
     """设置某会话的主动消息覆盖（空参数则视为清除该会话覆盖）。
 
@@ -1888,26 +2053,87 @@ def set_proactive_override(plugin: Any, umo: str, values: dict) -> dict:
     主动消息是独立功能，没有实例级总闸（`enable_proactive` 已从 schema 删除）。
     参数里留空的项继承「主动消息」页的功能默认值。
     """
-    ov = plugin.scheduler.set_override(umo, values or {})
-    # 已放行但循环因故没起来（例如刚被放行）时补一次；没放行时
-    # ensure_started() 会直接返回 False，不会越权启动。
-    try:
-        plugin.scheduler.ensure_started()
-    except Exception:
-        pass
-    return {"overrides": ov, **build_proactive(plugin)}
+    u = str(umo or "").strip()
+
+    def _run() -> dict:
+        ov = plugin.scheduler.set_override(u, values or {})
+        # 已放行但循环因故没起来（例如刚被放行）时补一次；没放行时
+        # ensure_started() 会直接返回 False，不会越权启动。
+        try:
+            plugin.scheduler.ensure_started()
+        except Exception:
+            pass
+        return {"overrides": ov, **build_proactive(plugin)}
+
+    return _with_inst_scope(plugin, _inst_of_umo(u), _run)
 
 
 def clear_proactive_override(plugin: Any, umo: str) -> dict:
-    plugin.scheduler.clear_override(umo)
-    return {"overrides": plugin.scheduler.overrides(),
-            **build_proactive(plugin)}
+    u = str(umo or "").strip()
+
+    def _run() -> dict:
+        plugin.scheduler.clear_override(u)
+        return {"overrides": plugin.scheduler.overrides(),
+                **build_proactive(plugin)}
+
+    return _with_inst_scope(plugin, _inst_of_umo(u), _run)
 
 
 # ---------------------------------------------------------------- 会话发言参数
 
 def _session_params_store(plugin: Any):
     return getattr(plugin, "_session_params", None)
+
+
+def _session_yandere_store(plugin: Any):
+    return getattr(plugin, "_session_yandere", None)
+
+
+def _t1_profiles_store(plugin: Any):
+    return getattr(plugin, "_t1_profiles", None)
+
+
+def _build_t1_row(plugin: Any, umo: str, doc: Any) -> dict:
+    from .protagonist import (
+        ORDERED_WORLD_CODES,
+        WORLD_SPECS,
+        doc_world_code,
+        resolve_effective_t1_profile,
+        t1_scope_of,
+    )
+    groups = getattr(plugin, "groups", None)
+    scope = t1_scope_of(umo, groups)
+    in_grp = False
+    try:
+        in_grp = bool(groups is not None and groups.in_group(umo))
+    except Exception:
+        in_grp = False
+    wcode = doc_world_code(doc) if doc is not None else ""
+    spec = WORLD_SPECS.get(wcode)
+    store = _t1_profiles_store(plugin)
+    eff = resolve_effective_t1_profile(store, scope, wcode) if spec else {}
+    return {
+        "world": wcode,
+        "world_name": spec.world_name if spec else "",
+        "role_name": spec.role_name if spec else "",
+        "scope": scope,
+        "group_shared": in_grp,
+        "gender_switchable": bool(spec.gender_switchable) if spec else False,
+        "variants": [{"id": k, "label": vs.label, "name": vs.name}
+                     for k, vs in spec.variants.items()] if spec else [],
+        "outfits": [{"id": k, "title": spec.outfits[k].title}
+                    for k in spec.outfit_order] if spec and spec.outfits else [],
+        "has_mask": bool(spec and spec.mask is not None),
+        "state": eff,
+        "worlds": [
+            {
+                "code": c,
+                "name": WORLD_SPECS[c].world_name,
+                "role_name": WORLD_SPECS[c].role_name,
+            }
+            for c in ORDERED_WORLD_CODES
+        ],
+    }
 
 
 def _is_private_umo(umo: str) -> bool:
@@ -1945,10 +2171,17 @@ def _session_persona_info(plugin: Any, umo: str) -> dict:
         pass
 
     default_pid = ""
+    default_name = ""
     try:
         default_pid = str(plugin._cfg("persona_current", "", inst=inst) or "").strip()
+        if default_pid:
+            ddoc = plugin.personas.resolve(default_pid)
+            if ddoc is not None:
+                default_pid = ddoc.id
+                default_name = ddoc.display_name
     except Exception:
         default_pid = ""
+        default_name = ""
 
     return {
         "umo": umo,
@@ -1957,20 +2190,26 @@ def _session_persona_info(plugin: Any, umo: str) -> dict:
         "effective": cur_pid,
         "effective_name": cur_name,
         "group": group_name,
-        # 2026-11-30：组不再锁人格。`locked` 保留字段名（前端还在读），值恒 False；
-        # `follows_group` = 会话没自己的选择、正吃着组的默认人格。
+        # 记忆组不再统一下发人格：未设单会话覆写时一律跟随所属实例默认人格
         "locked": False,
-        "follows_group": bool(group_name) and not override,
+        "follows_group": False,
+        "follows_instance": not override,
         "default": default_pid,
+        "default_name": default_name,
     }
 
 
 def _session_persona_choices(plugin: Any) -> tuple[list[dict], dict[str, dict]]:
     """人格字典列表 + 每个实例的可用人格描述（同记忆组页口径）。"""
+    from .persona.render import persona_supports_yandere, persona_yandere_label
     try:
         plugin.personas.sync_if_stale(min_interval_s=0.5)
-        personas = [{"id": d.id, "name": d.display_name}
-                    for d in plugin.personas.all()]
+        personas = [{
+            "id": d.id,
+            "name": d.display_name,
+            "supports_yandere": persona_supports_yandere(d),
+            "yandere_label": persona_yandere_label(d),
+        } for d in plugin.personas.all()]
     except Exception:
         personas = []
     inst_info: dict[str, dict] = {}
@@ -2052,33 +2291,32 @@ def set_session_persona(plugin: Any, umo: str, pid: str) -> dict:
                 "从现在起请彻底以新角色的身份、口吻、称呼体系回应，"
                 "不要再用旧角色的自称或人名。"
             )
-            if callable(getattr(plugin, "_set_group_card", None)) and callable(
-                    getattr(plugin, "_spawn", None)):
-                try:
-                    plugin._spawn(plugin._set_group_card(umo, doc))
-                except Exception:
-                    pass
+        # 注意：单会话覆写不动 QQ 全局昵称与头像（QQ 资料归属于实例维度）。
     else:
         sp_map.pop(umo)
+        old = None
         doc = None
         try:
             doc = plugin._persona_for(umo)
         except Exception:
             doc = None
-        if doc is not None and callable(getattr(plugin, "_set_group_card", None)) and callable(
-                getattr(plugin, "_spawn", None)):
-            try:
-                plugin._spawn(plugin._set_group_card(umo, doc))
-            except Exception:
-                pass
+        notice_map = getattr(plugin, "_persona_switch_notice", None)
+        if isinstance(notice_map, dict) and doc is not None:
+            notice_map[umo] = (
+                f"人格已切换：你现在扮演的是「{doc.display_name}」"
+                f"（id: {doc.id}）。从现在起请彻底以新角色的身份、口吻、"
+                "称呼体系回应，不要再用旧角色的自称或人名。"
+            )
     return build_session_params(plugin)
 
 
 def build_session_params(plugin: Any) -> dict:
     """返回规则定义 + 每个规格化会话的覆盖与解析结果（驱动「会话设置」页签）。"""
+    from .persona.render import persona_supports_yandere, persona_yandere_label
     from .session_params import (MODE_LABELS, RULE_IDS, RULE_LABELS,
-                                 describe)
+                                 describe, yandere_session_states)
     sp = _session_params_store(plugin)
+    ys = _session_yandere_store(plugin)
     ov_all = {}
     try:
         if sp is not None:
@@ -2090,7 +2328,7 @@ def build_session_params(plugin: Any) -> dict:
     except Exception:
         global_mode = 1
     try:
-        sessions = [s["umo"] for s in build_sessions(plugin)["sessions"]]
+        sessions = [s["umo"] for s in build_sessions(plugin, include_users=False)["sessions"]]
     except Exception:
         sessions = []
     personas, inst_info = _session_persona_choices(plugin)
@@ -2103,9 +2341,43 @@ def build_session_params(plugin: Any) -> dict:
             r = {"mode": 1, "nsfw": True, "mode_label": "",
                  "inherited": True}
         pinfo = _session_persona_info(plugin, u)
+        eff_pid = str(pinfo.get("effective") or "").strip()
+        eff_doc = None
+        try:
+            eff_doc = plugin.personas.get(eff_pid) if eff_pid else plugin._persona_for(u)
+        except Exception:
+            eff_doc = None
+        y_sup = persona_supports_yandere(eff_doc)
+        y_lbl = persona_yandere_label(eff_doc)
+        y_states = yandere_session_states(ys, u)
+        # 已保存列表中只保留仍存在于库里且支持该开关的人格状态（展示名字方便阅读）
+        saved_items: list[dict] = []
+        for pid, on in y_states.items():
+            if not on:
+                continue
+            sdoc = plugin.personas.get(pid)
+            saved_items.append({
+                "id": pid,
+                "name": sdoc.display_name if sdoc else pid,
+                "label": persona_yandere_label(sdoc) or "专属模式",
+                "enabled": True,
+            })
+        yinfo = {
+            "persona_id": eff_pid or (eff_doc.id if eff_doc else ""),
+            "persona_name": pinfo.get("effective_name") or (eff_doc.display_name if eff_doc else ""),
+            "supported": y_sup,
+            "label": y_lbl,
+            "enabled": bool(y_sup and eff_pid and y_states.get(eff_pid, False)),
+            "saved": y_states,
+            "saved_items": saved_items,
+        }
+        try:
+            t1info = _build_t1_row(plugin, u, eff_doc)
+        except Exception:
+            t1info = {}
         rows.append({"umo": u, "is_private": priv,
                      "override": ov_all.get(u) or None, "resolve": r,
-                     "persona": pinfo})
+                     "persona": pinfo, "yandere": yinfo, "t1": t1info})
     return {
         "modes": [{"id": m, "label": lbl} for m, lbl in
                   sorted(MODE_LABELS.items())],
@@ -2118,6 +2390,76 @@ def build_session_params(plugin: Any) -> dict:
     }
 
 
+def set_session_yandere(plugin: Any, umo: str, enabled: bool,
+                        persona_id: str = "") -> dict:
+    """设置某会话某人格的专属暗版/二创属性开关（不支持的人格一律拒绝）。"""
+    from .persona.render import persona_supports_yandere
+    from .session_params import set_session_yandere as _set_y
+    ys = _session_yandere_store(plugin)
+    if ys is None:
+        raise RuntimeError("人格专属开关存储未初始化")
+    u = str(umo or "").strip()
+    if not u:
+        raise ValueError("umo 不能为空")
+    pid = str(persona_id or "").strip()
+    doc = plugin.personas.resolve(pid) if pid else plugin._persona_for(u)
+    if doc is None:
+        raise ValueError(f"未找到有效人格：{pid or u}")
+    if not persona_supports_yandere(doc):
+        raise ValueError(f"人格「{doc.display_name}」未量身定制暗版/二创属性，禁止切换")
+    _set_y(ys, u, doc.id, bool(enabled))
+    set_y_q = getattr(plugin, "_queue_yandere_switch_notice", None)
+    if callable(set_y_q):
+        set_y_q(u, doc, bool(enabled))
+    return build_session_params(plugin)
+
+
+def set_session_t1_profile(
+    plugin: Any,
+    umo: str,
+    *,
+    world: str = "",
+    variant: str | None = None,
+    outfit: str | None = None,
+    masked: Any = None,
+    note: str | None = None,
+    reset: bool = False,
+) -> dict:
+    """设置会话（同记忆组共享）的 Tier 1 主角外观/服饰/面具/备注。"""
+    from .protagonist import (
+        doc_world_code,
+        reset_t1_profile,
+        resolve_world_code,
+        set_t1_profile,
+        t1_scope_of,
+    )
+    store = _t1_profiles_store(plugin)
+    if store is None:
+        raise RuntimeError("T1 外观档案存储未初始化")
+    u = str(umo or "").strip()
+    if not u:
+        raise ValueError("umo 不能为空")
+    wcode = resolve_world_code(world)
+    if not wcode:
+        doc = plugin._persona_for(u)
+        wcode = doc_world_code(doc) if doc is not None else ""
+    if not wcode:
+        raise ValueError("无法解析世界观代号")
+    scope = t1_scope_of(u, getattr(plugin, "groups", None))
+    if reset:
+        _old, _new, changes = reset_t1_profile(store, scope, wcode)
+    else:
+        _old, _new, changes = set_t1_profile(
+            store, scope, wcode,
+            variant=variant, outfit=outfit, masked=masked, note=note,
+        )
+    if changes:
+        qfn = getattr(plugin, "_queue_t1_switch_notice", None)
+        if callable(qfn):
+            qfn(u, wcode, changes)
+    return build_session_params(plugin)
+
+
 def set_session_params(plugin: Any, umo: str, values: dict) -> dict:
     """写入某会话的发言参数覆盖（支持传 None/空串清除单个字段；全空 = 清除该会话）。"""
     from .session_params import normalize_override
@@ -2127,10 +2469,11 @@ def set_session_params(plugin: Any, umo: str, values: dict) -> dict:
     umo = str(umo)
     raw = values if isinstance(values, dict) else {}
     v = normalize_override(raw)
-    cur = dict(sp.get(umo) or {})
-    if "mode" in raw and "mode" not in v:
+    cur = {} if not raw else dict(sp.get(umo) or {})
+    m_raw = raw.get("mode")
+    if "mode" in raw and "mode" not in v and not isinstance(m_raw, bool) and m_raw in (None, "", 0):
         cur.pop("mode", None)
-    if "rules" in raw and "rules" not in v:
+    if "rules" in raw and "rules" not in v and raw.get("rules") in (None, ""):
         cur.pop("rules", None)
     cur.update(v)
     if not cur:
@@ -2198,7 +2541,7 @@ def set_session_privileges(plugin: Any, scope: str, qids: Any) -> dict:
     """把某实例的特权用户设为**第一名**（只允许一名）。"""
     inst = str(scope or "").strip().strip(":")
     if not inst:
-        raise RuntimeError("scope 不能为空（传实例 id，如 Banyan）")
+        raise RuntimeError("scope 不能为空（传实例 id，如 BotA）")
     if isinstance(qids, (list, tuple)):
         uid = next((str(q).strip() for q in qids if str(q).strip()), "")
     else:
@@ -2288,7 +2631,7 @@ def build_groups(plugin: Any) -> dict:
     # `state.sessions()` 给的是 safe 目录名（冒号被换成下划线）。这里必须走
     # `_resolve_umo`（含 `实例_类型_id` 反推），否则**没有状态记录的会话**会以
     # `Banyan_GroupMessage_xxx` 的形式漏进未归组；再点「加入」时实例解析不出来，
-    # 就会报「人格组已属于实例 Banyan，不能把 Banyan_GroupMessage_xxx 并进去」。
+    # 就会报「人格组已属于实例 BotA，不能把 Banyan_GroupMessage_xxx 并进去」。
     names = _user_names(plugin)
     gnames = _group_names(plugin)
     try:
@@ -2386,11 +2729,6 @@ def assign_group(plugin: Any, umos: Any, group: str) -> dict:
     items = list(umos) if isinstance(umos, (list, tuple)) else [umos]
     items = [_norm_umo(u) for u in items]
     added = plugin.groups.assign_many(items, group)
-    for u in added:
-        try:
-            plugin.apply_group_to_session(u)
-        except Exception:
-            pass
     home = ""
     warn: list[str] = []
     try:
@@ -2434,64 +2772,8 @@ def delete_group(plugin: Any, name: str) -> dict:
 
 def set_group_persona(plugin: Any, group: str, pid: str,
                       force: bool = False) -> dict:
-    """给组指定**默认人格**，并把没有自己选择的成员补上种子。
-
-    2026-11-30 改口径：组人格从「全组覆盖」降为「新成员默认值」。所以：
-
-    * `force=False`（默认）：只改组字段 + 给**还没有自己人格**的成员补种子，
-      有自己选择的成员一律不动（这就是"我只是想改默认值"的正常预期）；
-    * `force=True`：把全组每个会话的个人选择都覆盖成这个值（旧的"换整组"
-      能力，页面上的「应用到全组」按钮走这条）。
-
-    跨实例组要按**每个成员实例**判授权：主实例有授权不代表别的实例也有；
-    只有全都没有授权时才拒绝，部分没有就照常设、逐个成员应用时跳过。
-    """
-    group = str(group or "").strip()
-    pid = str(pid or "").strip()
-    warn: list[str] = []
-    if pid:
-        if pid not in plugin.personas:
-            raise ValueError(f"未知人格：{pid}")
-        meta = plugin.groups.meta(group)
-        pool = getattr(plugin, "_persona_pool", None)
-        insts = [str(meta.get("instance") or "")]
-        insts += [str(i) for i in (meta.get("instances") or [])]
-        insts = [i for i in dict.fromkeys(insts) if i]
-        if pool is not None and insts:
-            ok = [i for i in insts if _pool_ok(pool, i, pid)]
-            if not ok:
-                raise ValueError(
-                    f"人格 {pid} 未授权给该组的任何实例（{', '.join(insts)}），"
-                    "请先在「人格分配」里授权")
-            miss = [i for i in insts if i not in ok]
-            if miss:
-                warn.append(
-                    f"人格 {pid} 未授权给实例 {', '.join(miss)}，"
-                    "这些实例的会话会跳过应用（名片与切换提醒不改）")
-    plugin.groups.set_persona(group, pid)
-    seeded = forced = 0
-    for u in plugin.groups.members(group):
-        try:
-            if force and pid:
-                doc = plugin.personas.get(pid)
-                if doc is not None and plugin._persona_ok(u, doc):
-                    plugin._session_persona.set(u, pid)
-                    plugin._persona_switch_notice[u] = (
-                        f"人格已切换：你现在扮演的是「{doc.display_name}」"
-                        f"（id: {doc.id}）。从现在起请彻底以新角色的身份、"
-                        "口吻、称呼体系回应，不要再用旧角色的自称或人名。")
-                    plugin._spawn(plugin._set_group_card(u, doc))
-                    forced += 1
-                continue
-            had = getattr(plugin, "_session_persona", None)
-            own = str((had.get(u) if had is not None else "") or "").strip()
-            plugin.apply_group_to_session(u)
-            if not own:
-                seeded += 1
-        except Exception:
-            pass
-    return {"group": group, "warnings": warn, "force": bool(force),
-            "seeded": seeded, "forced": forced, **build_groups(plugin)}
+    """记忆组已改为仅跨会话共享长期记忆，不再统一下发人格。"""
+    raise ValueError("记忆组已改为仅共享长期记忆，不再统一下发人格，请按实例或单会话切换人格")
 
 
 def _pool_ok(pool: Any, inst: str, pid: str) -> bool:
@@ -2529,17 +2811,73 @@ def rename_group(plugin: Any, old: str, new: str) -> dict:
 
 # ---------------------------------------------------------------- 多人格同台
 
+def _costar_inst_enabled(plugin: Any, umo: str = "", inst: str = "") -> bool:
+    fn = getattr(plugin, "_costar_on", None)
+    if callable(fn):
+        try:
+            return bool(fn(umo=umo, inst=inst))
+        except TypeError:
+            try:
+                return bool(fn())
+            except Exception:
+                return True
+        except Exception:
+            return True
+    try:
+        return bool(plugin._cfg("costar_enabled", True, inst=inst or None))
+    except TypeError:
+        try:
+            return bool(plugin._cfg("costar_enabled", True))
+        except Exception:
+            return True
+    except Exception:
+        return True
+
+
+def _costar_inst_max(plugin: Any, umo: str = "", inst: str = "") -> int:
+    fn = getattr(plugin, "_costar_max", None)
+    if callable(fn):
+        try:
+            return int(fn(umo=umo, inst=inst))
+        except TypeError:
+            try:
+                return int(fn())
+            except Exception:
+                return 3
+        except Exception:
+            return 3
+    return 3
+
+
 def build_costars(plugin: Any) -> dict:
     """启用多人格同台的会话 + 登场人格（主 + 副）+ 是否生效。
 
-    「生效」= 该会话当前是剧情模式（mode 1）**且**有副人格 —— 与主流程
+    「生效」= 所属实例开启同台 **且** 该会话当前是剧情模式（mode 1）**且**
+    至少有 1 名有效（非主角且已授权）副人格 —— 与主流程
     `on_llm_request` 的注入闸门同源（见 core/costars.py 与 main._costar_block）。
     """
     from .session_params import MODE_LABELS
 
     personas = getattr(plugin, "personas", None)
+    inst_store = getattr(plugin, "_inst_store", None)
+    live_insts: list[str] = []
+    if inst_store is not None:
+        try:
+            live_insts = [str(x) for x in (inst_store.live_ids() or []) if str(x)]
+        except Exception:
+            live_insts = []
+
+    inst_rows: list[dict] = []
+    for iid in live_insts:
+        inst_rows.append({
+            "id": iid,
+            "enabled": _costar_inst_enabled(plugin, inst=iid),
+            "max": _costar_inst_max(plugin, inst=iid),
+        })
+
     rows: list[dict] = []
     for umo, pids in plugin.costars.all().items():
+        inst = str(umo or "").split(":", 1)[0].strip()
         is_private = ("FriendMessage" in umo or "PrivateMessage" in umo)
         try:
             mode, _nsfw = plugin._resolve_session_params(umo, is_private)
@@ -2549,37 +2887,110 @@ def build_costars(plugin: Any) -> dict:
             doc = plugin._persona_for(umo)
         except Exception:
             doc = None
+        main_id = doc.id if doc else ""
+        inst_on = _costar_inst_enabled(plugin, umo=umo, inst=inst)
+        inst_cap = _costar_inst_max(plugin, umo=umo, inst=inst)
         cast = []
+        valid_cnt = 0
         for pid in pids:
             d = personas.get(pid) if personas is not None else None
-            cast.append({"id": pid, "name": d.display_name if d else pid})
+            is_main = bool(main_id and pid == main_id)
+            granted = True
+            if d is not None and callable(getattr(plugin, "_persona_ok", None)):
+                try:
+                    granted = bool(plugin._persona_ok(umo, d))
+                except Exception:
+                    granted = True
+            elif d is None:
+                granted = False
+            if not is_main and granted:
+                valid_cnt += 1
+            cast.append({
+                "id": pid,
+                "name": d.display_name if d else pid,
+                "is_main": is_main,
+                "granted": granted,
+            })
+        eff = inst_on and int(mode) == 1 and valid_cnt > 0
+        reason = ""
+        if not eff:
+            if not inst_on:
+                reason = f"实例「{inst or '默认'}」未开启同台"
+            elif int(mode) != 1:
+                reason = "当前为纯信息模式（仅剧情模式生效）"
+            elif not cast:
+                reason = "未配置副人格"
+            else:
+                reason = "副人格与主角重复或未授权"
         rows.append({
             "umo": umo,
+            "inst": inst,
+            "inst_enabled": inst_on,
+            "max": inst_cap,
             "is_private": is_private,
             "mode": int(mode),
             "mode_label": MODE_LABELS.get(int(mode), str(mode)),
-            "main_id": doc.id if doc else "",
+            "main_id": main_id,
             "main_name": doc.display_name if doc else "",
             "costars": cast,
-            "effective": int(mode) == 1 and bool(cast),
+            "effective": eff,
+            "reason": reason,
         })
     rows.sort(key=lambda r: r["umo"])
-    try:
-        cap = int(plugin._costar_max())
-    except Exception:
-        cap = 3
-    try:
-        enabled = bool(plugin._cfg("costar_enabled", True))
-    except Exception:
-        enabled = True
+    if inst_rows:
+        enabled = any(r["enabled"] for r in inst_rows)
+        cap = max(r["max"] for r in inst_rows)
+    else:
+        enabled = _costar_inst_enabled(plugin)
+        cap = _costar_inst_max(plugin)
     return {
         "rows": rows,
         "count": len(rows),
         "max": cap,
         "enabled": enabled,
+        "instances": inst_rows,
         "personas": ([{"id": d.id, "name": d.display_name}
                       for d in personas.all()] if personas is not None else []),
     }
+
+
+def set_costars(plugin: Any, umo: str, pids: Any) -> dict:
+    """设置某会话的同台副人格列表（去重、跳过主角与未授权项、按上限截断）。"""
+    u = str(umo or "").strip()
+    if not u:
+        raise ValueError("umo 不能为空")
+    raw = pids if isinstance(pids, (list, tuple)) else ([pids] if pids else [])
+    personas = getattr(plugin, "personas", None)
+    try:
+        main_doc = plugin._persona_for(u)
+    except Exception:
+        main_doc = None
+    main_id = getattr(main_doc, "id", "") if main_doc is not None else ""
+    clean: list[str] = []
+    for item in raw:
+        s = str(item or "").strip()
+        if not s:
+            continue
+        doc = personas.resolve(s) if personas is not None else None
+        if personas is not None and doc is None:
+            raise ValueError(f"未知人格：{s}")
+        pid = doc.id if doc is not None else s
+        if main_id and pid == main_id:
+            continue
+        if doc is not None and callable(getattr(plugin, "_persona_ok", None)):
+            if not plugin._persona_ok(u, doc):
+                raise ValueError(f"人格「{doc.display_name}」未授权给该实例")
+        if pid not in clean:
+            clean.append(pid)
+    cap = _costar_inst_max(plugin, umo=u)
+    if cap > 0:
+        clean = clean[:cap]
+    setter = getattr(plugin, "_set_costars", None)
+    if callable(setter):
+        setter(u, clean)
+    else:
+        plugin.costars.set(u, clean)
+    return build_costars(plugin)
 
 
 def remove_costar(plugin: Any, umo: str, pid: str) -> dict:
@@ -2622,6 +3033,9 @@ def build_config(plugin: Any, config: Any = None, inst: str = "") -> dict:
         cur = dict(cfg)             # AstrBotConfig 是 dict 子类，直接拷贝
     except Exception:
         cur = {}
+    from .global_models import KEYS
+    for key in KEYS:
+        cur.pop(key, None)
     # 不存在的键补 schema 默认值，便于页面稳定渲染
     for k, spec in schema.items():
         if k not in cur:
@@ -2687,6 +3101,9 @@ def set_config(plugin: Any, values: dict, inst: str = "") -> dict:
     schema = _load_schema()
     if not isinstance(values, dict):
         values = {}
+    from .global_models import KEYS
+    if set(values).intersection(KEYS):
+        raise ValueError("辅助模型请在系统的全局模型页面设置")
     cfg = plugin.config if inst == DEFAULT_TPL else plugin.cfg_of(inst)
     applied: list[str] = []
     for k, v in values.items():
@@ -2725,162 +3142,6 @@ def set_config(plugin: Any, values: dict, inst: str = "") -> dict:
         synced = [f"sync 失败: {e!r}"]
     return {"applied": applied, "synced": synced, "forced": forced,
             **build_config(plugin, cfg, inst)}
-
-
-# ---------------------------------------------------------------- 年龄线（年龄口径守卫）
-#
-# 这个页签只做三件事：
-#   ① 让用户开关/调参（写的是**插件配置本体**，全局生效，不分实例）；
-#   ② 只读展示"现在拦什么"：默认线索词表 + 拒答判据摘要；
-#   ③ 只读列出"哪些人格卡会被上调年龄"—— 否则用户改完开关也不知道自己在改谁。
-AGE_GUARD_KEYS: tuple[str, ...] = (
-    "age_guard_enabled",
-    "age_guard_only_grok",
-    "age_guard_default_age",
-    "age_guard_rewrite_model",
-    "age_guard_extra_cues",
-    "age_guard_keep_young_descriptors",
-    "age_guard_max_chars",
-    "age_guard_age_up_persona",
-    "age_guard_age_up_mode",
-    "age_guard_stream_guard",
-    "age_guard_sniff_chars",
-    "age_guard_sniff_timeout",
-)
-
-
-def _personas_under_age_floor(plugin: Any) -> list[dict]:
-    """列出人格卡里**出现**低于 21 岁年龄表述的那些（只读展示用）。
-
-    注意语义：`age` 是"第一处能解析出的低龄数字"，**不等于角色现在未成年** ——
-    很多卡会写「四岁那年确诊…」「十岁生日那天…」这类早年经历。守卫并不区分
-    这两者：重试那一次会把所有低于门槛的年龄表述一并上调（见 `age_up_text`），
-    所以这里如实展示"卡里有哪些低龄数字"就够了，别拿它当"未成年名单"。
-    """
-    out: list[dict] = []
-    try:
-        docs = list(plugin.personas.all())
-    except Exception:
-        return out
-    from . import age_guard as ag
-    for d in docs:
-        try:
-            body = (d.skill_body or "") + "\n" + "\n".join(
-                str(v or "") for v in (getattr(d, "content", {}) or {}).values())
-            raw = ag.persona_raw_age(body)
-        except Exception:
-            continue
-        if raw is not None and raw < ag.AGE_FLOOR:
-            out.append({"id": d.id, "name": d.display_name, "age": raw})
-    out.sort(key=lambda x: (x["age"], x["name"]))
-    return out
-
-
-def build_age_guard(plugin: Any) -> dict:
-    """「年龄线」页签：当前配置 + 默认词表 + 拒答特征（只读）。
-
-    Args:
-        plugin: 插件实例。
-
-    Returns:
-        页面渲染所需的全部数据。
-    """
-    from . import age_guard as ag
-
-    def cur(key: str, default: Any) -> Any:
-        try:
-            v = plugin.config.get(key, default)
-        except Exception:
-            return default
-        return default if v is None else v
-
-    try:
-        default_age = int(cur("age_guard_default_age", ag.DEFAULT_AGE))
-    except (TypeError, ValueError):
-        default_age = ag.DEFAULT_AGE
-    try:
-        max_chars = int(cur("age_guard_max_chars", 2000))
-    except (TypeError, ValueError):
-        max_chars = 2000
-    try:
-        sniff_chars = int(cur("age_guard_sniff_chars", 220))
-    except (TypeError, ValueError):
-        sniff_chars = 220
-    try:
-        sniff_timeout = float(cur("age_guard_sniff_timeout", 90.0))
-    except (TypeError, ValueError):
-        sniff_timeout = 90.0
-    up_mode = str(cur("age_guard_age_up_mode", "first") or "first").strip().lower()
-    if up_mode not in ("first", "all"):
-        up_mode = "first"
-    stats = {}
-    try:
-        stats = dict(getattr(plugin, "_stats", {}) or {})
-    except Exception:
-        stats = {}
-    return {
-        "scope": "global",
-        "current": {
-            "age_guard_enabled": bool(cur("age_guard_enabled", True)),
-            "age_guard_only_grok": bool(cur("age_guard_only_grok", True)),
-            "age_guard_default_age": default_age,
-            "age_guard_rewrite_model": str(
-                cur("age_guard_rewrite_model", "") or ""),
-            "age_guard_extra_cues": str(cur("age_guard_extra_cues", "") or ""),
-            "age_guard_keep_young_descriptors": bool(
-                cur("age_guard_keep_young_descriptors", True)),
-            "age_guard_max_chars": max_chars,
-            "age_guard_age_up_persona": bool(
-                cur("age_guard_age_up_persona", True)),
-            "age_guard_age_up_mode": up_mode,
-            "age_guard_stream_guard": bool(
-                cur("age_guard_stream_guard", True)),
-            "age_guard_sniff_chars": sniff_chars,
-            "age_guard_sniff_timeout": sniff_timeout,
-        },
-        "defaults": {
-            "age": ag.DEFAULT_AGE,
-            "age_floor": ag.AGE_FLOOR,
-            "max_chars": 2000,
-            "model": "deepseek-v4.1-flash",
-            "sniff_chars": 220,
-            "sniff_timeout": 90.0,
-            "age_up_mode": "first",
-        },
-        # 只读：默认线索词表（配置里只能追加，改不了这份）
-        "cue_words": list(ag.DEFAULT_AGE_CUES),
-        # 只读：拒答判据摘要（判据本体在 core/output.py::is_safety_refusal）
-        "refusal": {
-            "strong": list(ag.REFUSAL_FEATURES["strong"]),
-            "weak": list(ag.REFUSAL_FEATURES["weak"]),
-            "weak_max_len": ag.REFUSAL_WEAK_MAX_LEN,
-        },
-        # 只读：会被上调年龄的人格卡
-        "personas_under_floor": _personas_under_age_floor(plugin),
-        "stats": {"ageguard_retries": int(stats.get("ageguard_retries", 0))},
-    }
-
-
-def set_age_guard(plugin: Any, values: dict) -> dict:
-    """保存「年龄线」页签的配置（全局：写插件配置本体，不写实例 config.json）。
-
-    Args:
-        plugin: 插件实例。
-        values: 只认 `AGE_GUARD_KEYS` 里的键，其余忽略。
-
-    Returns:
-        与 `build_age_guard` 同构的最新数据。
-
-    Raises:
-        RuntimeError: 一个可保存的键都没有。
-    """
-    vals = {k: v for k, v in (values or {}).items() if k in AGE_GUARD_KEYS}
-    if not vals:
-        raise RuntimeError("没有可保存的年龄线配置项")
-    # inst=DEFAULT_TPL → `set_config` 写 `plugin.config` 并 save_config()，
-    # 与其它"全局"配置（如 pipeline_trace_seconds）同一条路径。
-    set_config(plugin, vals, DEFAULT_TPL)
-    return build_age_guard(plugin)
 
 
 # ---------------------------------------------------------------- 风格库
@@ -2967,7 +3228,7 @@ def set_style_bank(plugin: Any, values: dict) -> dict:
 
 def prune_stale(plugin: Any, *, sessions: list[str] | None = None,
                 users: list[str] | None = None,
-                proactive: list[str] | None = None) -> dict:
+                proactive: list[str] | None = None, inst: str = "") -> dict:
     """删除残留数据（管理页「清理残留」按钮调用，破坏性、不可撤销）。
 
     三类：
@@ -2982,8 +3243,7 @@ def prune_stale(plugin: Any, *, sessions: list[str] | None = None,
     from .state.store import safe_segment
 
     st = plugin.state
-    sched = getattr(plugin, "scheduler", None)
-    mem = getattr(plugin, "memory", None)
+    mem = getattr(plugin, "memory", None) if sessions else None
     grp = getattr(plugin, "groups", None)
     un = getattr(plugin, "_user_names", None)
     gn = getattr(plugin, "_group_names", None)
@@ -2992,7 +3252,29 @@ def prune_stale(plugin: Any, *, sessions: list[str] | None = None,
     removed_s: list[str] = []
     removed_u: list[str] = []
     removed_p: list[str] = []
+    skipped_p: list[str] = []
     skipped: list[str] = []
+
+    def forget_activity(umo: str, *, stale_only: bool) -> bool:
+        # 主动清理由读取账本的实例定位，兼容旧页面只提交 UMO 的请求。
+        # 普通会话列表跨实例，始终逐条定位，不能跟随当前选中的账本。
+        owner = (inst if stale_only else "") or _inst_of_umo(umo)
+        runtimes = getattr(plugin, "_runtimes", None)
+        if owner and runtimes is not None and owner not in runtimes:
+            return False
+
+        def remove() -> bool:
+            scheduler = getattr(plugin, "scheduler", None)
+            if scheduler is None:
+                return False
+            if stale_only and is_spec_umo(umo) and scheduler.is_known(umo):
+                # 从打开页面到点击确认之间，会话可能已经重新活跃。
+                skipped_p.append(umo)
+                return False
+            return scheduler.forget(umo)
+
+        return _with_inst_scope(plugin, owner, remove)
+
     for umo in sessions or []:
         umo = str(umo)
         key = _mem_key(plugin, umo) if mem else umo
@@ -3020,12 +3302,7 @@ def prune_stale(plugin: Any, *, sessions: list[str] | None = None,
             except Exception:
                 pass
         # 主动消息活跃项
-        if sched is not None:
-            try:
-                if umo in sched.state.sessions:
-                    sched.state.sessions.pop(umo, None)
-            except Exception:
-                pass
+        forget_activity(umo, stale_only=False)
         # 事件模板
         if tpl is not None:
             try:
@@ -3038,10 +3315,16 @@ def prune_stale(plugin: Any, *, sessions: list[str] | None = None,
                 grp.remove(umo)
             except Exception:
                 pass
-        # 群名映射
+        # 群名映射 & 专属开关记录
         if gn is not None:
             try:
                 gn.pop(umo)
+            except Exception:
+                pass
+        ys = _session_yandere_store(plugin)
+        if ys is not None:
+            try:
+                ys.pop(umo)
             except Exception:
                 pass
         removed_s.append(umo)
@@ -3061,28 +3344,17 @@ def prune_stale(plugin: Any, *, sessions: list[str] | None = None,
                 pass
         removed_u.append(uid)
 
-    if sched is not None:
-        for u in proactive or []:
-            # 走 forget() 而不是裸 pop：当日配额计数也要一起清，
-            # 否则同名会话以后回来时会被一条幽灵配额挡在 daily-quota。
-            try:
-                if sched.forget(u):
-                    removed_p.append(str(u))
-            except Exception:
-                if str(u) in sched.state.sessions:
-                    sched.state.sessions.pop(str(u), None)
-                    removed_p.append(str(u))
-        try:
-            sched.save(force=True)
-        except Exception:
-            pass
+    for u in proactive or []:
+        if forget_activity(str(u), stale_only=True):
+            removed_p.append(str(u))
     # 状态缓存失效，后续读取从磁盘重建
     try:
         st.invalidate()
     except Exception:
         pass
     return {"sessions": removed_s, "users": removed_u,
-            "proactive": removed_p, "skipped_linked": skipped}
+            "proactive": removed_p, "skipped_proactive": skipped_p,
+            "skipped_linked": skipped}
 
 
 # ---------------------------------------------------------------- 分段测试
@@ -3271,6 +3543,7 @@ def register(plugin: Any) -> list[str]:
     async def sessions():
         # 会话页要先拉一次 AstrBot 侧存活集：刚被用户在 AstrBot 删掉的会话
         # 立刻从下拉消失、进「残留数据」（孤儿会话可一键清理）。
+        lite = _qb("lite", False)
         alive = None
         ref = getattr(plugin, "_refresh_alive", None)
         if callable(ref):
@@ -3278,7 +3551,8 @@ def register(plugin: Any) -> list[str]:
                 alive = await ref(force=True)
             except Exception:
                 alive = None
-        return await _wrap(lambda: build_sessions(plugin, alive=alive))
+        return await _wrap(lambda: build_sessions(plugin, alive=alive,
+                                                  include_users=not lite))
 
     async def sessions_refresh_names(payload: dict | None = None):
         """调平台 API 补群名与成员昵称（见 refresh_names 的文档）。"""
@@ -3294,7 +3568,7 @@ def register(plugin: Any) -> list[str]:
         return await _wrap(lambda: build_stats(plugin, inst or _q("inst")))
 
     async def doctor():
-        return await _wrap(lambda: build_doctor(plugin))
+        return await _wrap(lambda: asyncio.to_thread(build_doctor, plugin))
 
     async def state_get(umo: str = "", persona: str = "", uid: str = ""):
         return await _wrap(lambda: build_state(
@@ -3334,10 +3608,13 @@ def register(plugin: Any) -> list[str]:
             plugin.end_inst(tok)
 
     async def memory(umo: str = "", inst: str = ""):
-        i = inst or _q("inst") or plugin._default_inst
+        u = umo or _q("umo")
+        mem_inst = (plugin.mem_inst_of(u)
+                    if u and hasattr(plugin, "mem_inst_of") else "")
+        i = inst or _q("inst") or mem_inst or plugin._default_inst
         tok = plugin.use_inst(i)
         try:
-            return await _wrap(lambda: build_memory(plugin, umo or _q("umo")))
+            return await _wrap(lambda: build_memory(plugin, u))
         finally:
             plugin.end_inst(tok)
 
@@ -3431,12 +3708,16 @@ def register(plugin: Any) -> list[str]:
             plugin, str(d.get("umo", ""))))
 
     async def memory_recall(payload: dict | None = None):
+        from .memory.nsfw import parse_bool_flag
         d = await _payload(payload)
+        raw_inc = d.get("include_nsfw", True)
+        inc_nsfw = True if raw_inc is None else parse_bool_flag(raw_inc)
         return await _wrap(lambda: recall_debug(
             plugin, str(d.get("umo", "")), str(d.get("query", "")),
             persona=str(d.get("persona", "")),
             top_k=int(d.get("top_k", 8) or 8),
-            policy=int(d.get("policy", 0) or 0)))
+            policy=int(d.get("policy", 0) or 0),
+            include_nsfw=inc_nsfw))
 
     async def memory_forget(payload: dict | None = None):
         d = await _payload(payload)
@@ -3472,6 +3753,27 @@ def register(plugin: Any) -> list[str]:
         try:
             return await _wrap(lambda: refix_memory_atoms(
                 plugin, umo, ids or []))
+        finally:
+            if tok is not None and callable(end_fn):
+                end_fn(tok)
+
+    async def memory_nsfw(payload: dict | None = None):
+        from .memory.nsfw import parse_bool_flag
+        d = await _payload(payload)
+        ids = d.get("ids")
+        if isinstance(ids, str):
+            ids = [i for i in ids.split(",") if i.strip()]
+        umo = str(d.get("umo", ""))
+        inst = str(d.get("inst") or _q("inst") or "")
+        if not inst and umo and hasattr(plugin, "mem_inst_of"):
+            inst = plugin.mem_inst_of(umo)
+        nsfw_flag = parse_bool_flag(d.get("nsfw", False))
+        use_fn = getattr(plugin, "use_inst", None)
+        end_fn = getattr(plugin, "end_inst", None)
+        tok = use_fn(inst, umo=umo) if callable(use_fn) else None
+        try:
+            return await _wrap(lambda: set_memory_nsfw(
+                plugin, umo, ids or [], nsfw_flag))
         finally:
             if tok is not None and callable(end_fn):
                 end_fn(tok)
@@ -3560,10 +3862,25 @@ def register(plugin: Any) -> list[str]:
     async def costars():
         return await _wrap(lambda: build_costars(plugin))
 
+    async def costars_set(payload: dict | None = None):
+        d = await _payload(payload)
+        pids = d.get("personas")
+        if pids is None:
+            pids = d.get("costars")
+        return await _wrap(lambda: set_costars(
+            plugin, str(d.get("umo", "")), pids))
+
     async def costars_remove(payload: dict | None = None):
         d = await _payload(payload)
         return await _wrap(lambda: remove_costar(
             plugin, str(d.get("umo", "")), str(d.get("persona", ""))))
+
+    async def models_get():
+        return await _wrap(lambda: plugin.global_models.describe(plugin.context))
+
+    async def models_set(payload: dict | None = None):
+        d = await _payload(payload)
+        return await _wrap(lambda: plugin.global_models.update(plugin, d.get("values")))
 
     async def config_get(inst: str = ""):
         return await _wrap(lambda: build_config(plugin, inst=inst or _q("inst")))
@@ -3574,22 +3891,19 @@ def register(plugin: Any) -> list[str]:
         inst = str(d.get("inst") or _q("inst") or "")
         res = await _wrap(lambda: set_config(plugin, vals, inst))
         if res.get("ok") and "persona_current" in vals and inst != DEFAULT_TPL:
+            iid = inst or getattr(plugin, "_default_inst", "")
             fn = getattr(plugin, "sync_instance_persona_contexts", None)
             if callable(fn):
                 try:
-                    await fn(inst or getattr(plugin, "_default_inst", ""))
+                    await fn(iid)
                 except Exception:
                     pass
+            syncer = getattr(plugin, "qq_profile", None)
+            if syncer is not None and iid:
+                doc = plugin.personas.resolve(str(vals.get("persona_current") or ""))
+                if doc is not None:
+                    syncer.schedule(iid, doc)
         return res
-
-    # ---- 年龄线（年龄口径守卫）：配置全局，因此不读 inst ----
-    async def age_guard_get():
-        return await _wrap(lambda: build_age_guard(plugin))
-
-    async def age_guard_set(payload: dict | None = None):
-        d = await _payload(payload)
-        return await _wrap(lambda: set_age_guard(
-            plugin, (d.get("values") or {}) if isinstance(d, dict) else {}))
 
     # ---- 风格库（样例/卡/词表，全局）----
     async def style_bank_get():
@@ -3630,18 +3944,45 @@ def register(plugin: Any) -> list[str]:
         return await _wrap(lambda: persona_pool_bulk(
             plugin, str(d.get("inst", "")), d.get("pids")))
 
+    async def _sync_inst_switch_effects(inst: str, pid: str):
+        doc = plugin.personas.resolve(str(pid or ""))
+        notice = ""
+        if doc is not None:
+            notice = (
+                f"人格已切换：你现在扮演的是「{doc.display_name}」"
+                f"（id: {doc.id}）。从现在起请彻底以新角色的身份、口吻、"
+                "称呼体系回应，不要再用旧角色的自称或人名。"
+            )
+        fn = getattr(plugin, "sync_instance_persona_contexts", None)
+        if callable(fn):
+            try:
+                await fn(inst, notice=notice)
+            except TypeError:
+                await fn(inst)
+            except Exception:
+                pass
+        syncer = getattr(plugin, "qq_profile", None)
+        if syncer is not None and doc is not None:
+            syncer.schedule(inst, doc)
+
     async def persona_pool_default_(payload: dict | None = None):
         d = await _payload(payload)
         inst = str(d.get("inst", ""))
-        res = await _wrap(lambda: persona_pool_default(
-            plugin, inst, str(d.get("pid", ""))))
+        pid = str(d.get("pid", ""))
+        res = await _wrap(lambda: persona_pool_default(plugin, inst, pid))
         if res.get("ok"):
-            fn = getattr(plugin, "sync_instance_persona_contexts", None)
-            if callable(fn):
-                try:
-                    await fn(inst)
-                except Exception:
-                    pass
+            await _sync_inst_switch_effects(inst, pid)
+        return res
+
+    async def instances_persona_set(payload: dict | None = None):
+        d = await _payload(payload)
+        inst = str(d.get("inst", ""))
+        pid = str(d.get("persona", d.get("pid", "")))
+        clear_ov = bool(d.get("clear_session_overrides", False))
+        res = await _wrap(lambda: set_instance_persona(
+            plugin, inst, pid, clear_session_overrides=clear_ov))
+        if res.get("ok"):
+            await _sync_inst_switch_effects(inst, pid)
         return res
 
     async def session_params():
@@ -3675,8 +4016,14 @@ def register(plugin: Any) -> list[str]:
 
     async def proactive_defaults_set(payload: dict | None = None):
         d = await _payload(payload)
-        return await _wrap(lambda: set_proactive_defaults(
-            plugin, (d.get("values") or {}) if isinstance(d, dict) else {}))
+        i = str((d.get("inst") if isinstance(d, dict) else "") or _q("inst") or "")
+        tok = plugin.use_inst(i) if i else None
+        try:
+            return await _wrap(lambda: set_proactive_defaults(
+                plugin, (d.get("values") or {}) if isinstance(d, dict) else {}))
+        finally:
+            if tok is not None:
+                plugin.end_inst(tok)
 
     async def proactive_override_set(payload: dict | None = None):
         d = await _payload(payload)
@@ -3693,18 +4040,73 @@ def register(plugin: Any) -> list[str]:
         return await _wrap(lambda: clear_session_params(
             plugin, str(d.get("umo", ""))))
 
+    async def session_params_yandere(payload: dict | None = None):
+        d = await _payload(payload)
+        return await _wrap(lambda: set_session_yandere(
+            plugin,
+            str(d.get("umo", "")),
+            bool(d.get("enabled", False)),
+            str(d.get("persona", "")),
+        ))
+
+    async def session_params_t1(payload: dict | None = None):
+        d = await _payload(payload)
+        return await _wrap(lambda: set_session_t1_profile(
+            plugin,
+            str(d.get("umo", "")),
+            world=str(d.get("world", "") or ""),
+            variant=(d.get("variant") if "variant" in d else None),
+            outfit=(d.get("outfit") if "outfit" in d else None),
+            masked=(d.get("masked") if "masked" in d else None),
+            note=(d.get("note") if "note" in d else None),
+            reset=bool(d.get("reset", False)),
+        ))
+
     async def proactive_override_clear(payload: dict | None = None):
         d = await _payload(payload)
         return await _wrap(lambda: clear_proactive_override(
             plugin, str(d.get("umo", ""))))
 
+    async def interject(inst: str = ""):
+        i = inst or _q("inst") or plugin._default_inst
+        tok = plugin.use_inst(i)
+        try:
+            return await _wrap(lambda: build_interject(plugin))
+        finally:
+            plugin.end_inst(tok)
+
+    async def interject_defaults_set(payload: dict | None = None):
+        d = await _payload(payload)
+        return await _wrap(lambda: set_interject_defaults(
+            plugin, (d.get("values") or {}) if isinstance(d, dict) else {}))
+
+    async def interject_override_set(payload: dict | None = None):
+        d = await _payload(payload)
+        return await _wrap(lambda: set_interject_override(
+            plugin, str(d.get("umo", "")),
+            d.get("values") or {},
+            replace=bool(d.get("replace", True))))
+
+    async def interject_override_clear(payload: dict | None = None):
+        d = await _payload(payload)
+        return await _wrap(lambda: clear_interject_override(
+            plugin, str(d.get("umo", ""))))
+
+    async def interject_reset_(payload: dict | None = None):
+        d = await _payload(payload)
+        return await _wrap(lambda: reset_interject(
+            plugin, str(d.get("umo", ""))))
+
     async def prune_(payload: dict | None = None):
         d = await _payload(payload)
+        if d.get("proactive") and callable(getattr(plugin, "_refresh_alive", None)):
+            await plugin._refresh_alive(force=True)
         return await _wrap(lambda: prune_stale(
             plugin,
             sessions=d.get("sessions") or None,
             users=d.get("users") or None,
-            proactive=d.get("proactive") or None))
+            proactive=d.get("proactive") or None,
+            inst=str(d.get("inst") or "")))
 
     async def segment_test_(payload: dict | None = None):
         d = await _payload(payload)
@@ -3790,6 +4192,8 @@ def register(plugin: Any) -> list[str]:
         "改写单条记忆的正文（重算向量并重建其图谱条目）")
     add("/memory/refix", memory_refix, ["POST"],
         "重新量化降级（未完成总结）的记忆条目")
+    add("/memory/nsfw", memory_nsfw, ["POST"],
+        "切换记忆条目的 NSFW 隔离标签（同步图谱）")
     add("/graph", graph, ["GET"], "知识图谱子图（可视化用）")
     add("/graph/node", graph_node, ["GET"], "图谱节点详情（邻居/条目）")
     add("/graph/search", graph_search_, ["GET"], "图谱路关键词检索")
@@ -3799,6 +4203,8 @@ def register(plugin: Any) -> list[str]:
     add("/session-params/set", session_params_set, ["POST"], "写入某会话的发言参数覆盖")
     add("/session-params/clear", session_params_clear, ["POST"], "清除某会话发言参数覆盖")
     add("/session-params/persona", session_persona_set, ["POST"], "设置/清除单个会话的人格覆盖（入组锁定）")
+    add("/session-params/yandere", session_params_yandere, ["POST"], "设置会话当前人格的专属暗版/二创属性开关")
+    add("/session-params/t1", session_params_t1, ["POST"], "设置会话所属记忆组的 Tier 1 主角外观与服饰/面具")
     add("/session-privileges", session_privileges, ["GET"],
         "分会话特权用户（全局+覆盖+每会话生效名单）")
     add("/session-privileges/set", session_privileges_set, ["POST"],
@@ -3812,17 +4218,47 @@ def register(plugin: Any) -> list[str]:
     add("/groups/remove", groups_remove, ["POST"], "把一批会话移出人格组")
     add("/groups/persona", groups_persona, ["POST"], "设置人格组的人格（组内同步）")
     add("/groups/costars", groups_costars, ["POST"], "设置人格组的副人格（组内同步）")
-    add("/groups/sync-cards", groups_sync_cards, ["POST"], "把组内会话的群名片对齐到当前人格")
+    async def qq_profile_sync(payload: dict | None = None):
+        d = await _payload(payload)
+        syncer = getattr(plugin, "qq_profile", None)
+        if syncer is None:
+            return _err("qq_profile 未初始化")
+        return await _wrap(lambda: syncer.sync_all_instances(
+            inst=str(d.get("inst", "") or "").strip(),
+            force=bool(d.get("force", True))))
+
+    async def qq_profile_fetch_defaults(payload: dict | None = None):
+        d = await _payload(payload)
+        syncer = getattr(plugin, "qq_profile", None)
+        if syncer is None:
+            return _err("qq_profile 未初始化")
+        return await _wrap(lambda: syncer.fetch_online_default_avatars(
+            inst=str(d.get("inst", "") or "").strip(),
+            overwrite=bool(d.get("overwrite", False))))
+
+    async def qq_profile_clear_cards(payload: dict | None = None):
+        d = await _payload(payload)
+        syncer = getattr(plugin, "qq_profile", None)
+        if syncer is None:
+            return _err("qq_profile 未初始化")
+        return await _wrap(lambda: syncer.clear_group_cards(
+            inst=str(d.get("inst", "") or "").strip(),
+            group_id=str(d.get("group_id", "") or "").strip()))
+
+    add("/groups/sync-cards", groups_sync_cards, ["POST"], "将组所属实例的 QQ 昵称与头像同步到当前人格")
+    add("/qq-profile/sync", qq_profile_sync, ["POST"], "立即同步实例 QQ 昵称与头像到当前人格")
+    add("/qq-profile/fetch-defaults", qq_profile_fetch_defaults, ["POST"], "从在线实例抓取默认人格头像存进 avatars/")
+    add("/qq-profile/clear-group-cards", qq_profile_clear_cards, ["POST"], "清空机器人所在群的群名片")
     add("/groups/rename", groups_rename, ["POST"], "重命名人格组（保留成员）")
     add("/costars", costars, ["GET"], "多人格同台：启用会话与登场人格")
+    add("/costars/set", costars_set, ["POST"],
+        "设置某会话多人格同台的副人格列表")
     add("/costars/remove", costars_remove, ["POST"],
         "把一个副人格移出某会话的同台")
+    add("/global-models", models_get, ["GET"], "读取全局辅助模型")
+    add("/global-models/set", models_set, ["POST"], "保存全局辅助模型")
     add("/config", config_get, ["GET"], "读取插件配置（schema + 当前值）")
     add("/config/set", config_set, ["POST"], "批量修改配置并保存、热同步")
-    add("/age_guard", age_guard_get, ["GET"],
-        "年龄口径守卫：当前配置、默认线索词表与拒答特征（只读）")
-    add("/age_guard", age_guard_set, ["POST"],
-        "保存年龄口径守卫配置（全局，不分实例）")
     add("/style_bank", style_bank_get, ["GET"],
         "风格库：风格卡 / 用词表 / 样例列表（全局）")
     add("/style_bank", style_bank_set, ["POST"],
@@ -3837,12 +4273,22 @@ def register(plugin: Any) -> list[str]:
     add("/persona-pool/revoke", persona_pool_revoke_, ["POST"], "撤销某实例的人格授权")
     add("/persona-pool/bulk", persona_pool_bulk_, ["POST"], "整行保存某实例的授权列表")
     add("/persona-pool/default", persona_pool_default_, ["POST"], "设置某实例的默认人格")
+    add("/instances/persona", instances_persona_set, ["POST"], "以实例为单位切换人格（同步上下文与 QQ 资料）")
     add("/proactive/defaults", proactive_defaults_set, ["POST"],
         "保存主动消息的功能级默认参数（会话留空时继承）")
     add("/proactive/override", proactive_override_set, ["POST"],
         "设置某会话的主动消息参数覆盖")
     add("/proactive/override/clear", proactive_override_clear, ["POST"],
         "清除某会话的主动消息覆盖")
+    add("/interject", interject, ["GET"], "插话与意图中心：默认参数、分群覆写与实时概率")
+    add("/interject/defaults", interject_defaults_set, ["POST"],
+        "保存插话与意图的全局功能默认参数")
+    add("/interject/override", interject_override_set, ["POST"],
+        "设置某群聊的插话/意图/不回复判定覆写")
+    add("/interject/override/clear", interject_override_clear, ["POST"],
+        "清除某群聊的插话/意图/不回复判定覆写")
+    add("/interject/reset", interject_reset_, ["POST"],
+        "重置某群聊的注意力冷却与意图抽样状态")
     add("/prune", prune_, ["POST"], "删除残留会话/用户/主动状态数据")
     add("/segment/test", segment_test_, ["POST"], "试跑分段子代理")
     add("/segment-prompts", segment_prompts, ["GET"],

@@ -8,7 +8,7 @@
 --------
 1. 每个启用的平台实例建 `instances/<id>/config.json`（当前全局配置的快照；
    第一个实例保留全量，其余套 MINIMAL_PRESET）。
-2. `instances/<id>/personas.json`：`diy_sui` 只授权给 Sui，其余给 Banyan。
+2. `instances/<id>/personas.json`：`diy_sui` 只授权给 BotB，其余给 BotA。
 3. `memory.db` 拆库：复制一份，按 `umo` 前缀删掉别人的行。
 4. `graph.db` 拆库：复制一份，按本库现存 `source_memory_id` 剪枝。
 
